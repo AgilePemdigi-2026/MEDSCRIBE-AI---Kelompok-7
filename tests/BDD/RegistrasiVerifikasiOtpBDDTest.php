@@ -128,6 +128,9 @@ class RegistrasiVerifikasiOtpBDDTest extends BDDTestCase
         $this->assertEquals('perawat', $user->role);
         $this->assertNotNull($user->email_verified_at);
 
+        $this->and('Akun baru berstatus menunggu persetujuan admin rumah sakit');
+        $this->assertSame('pending', $user->approval_status);
+
         $this->and('Data pending registration dibersihkan');
         $this->assertDatabaseMissing('pending_registrations', ['email' => $email]);
 
@@ -201,6 +204,9 @@ class RegistrasiVerifikasiOtpBDDTest extends BDDTestCase
 
         $this->then('Sistem menolak verifikasi karena OTP telah kedaluwarsa');
         $response->assertSessionHasErrors(['otp' => 'Kode verifikasi telah kedaluwarsa. Silakan minta kode verifikasi baru.']);
+
+        $this->and('Record pengguna belum dibuat');
+        $this->assertDatabaseMissing('pengguna', ['email' => $email]);
     }
 
     /**
@@ -233,8 +239,84 @@ class RegistrasiVerifikasiOtpBDDTest extends BDDTestCase
         $response->assertSessionHas('status', 'Kode verifikasi baru telah dikirimkan ke email Anda.');
 
         $this->and('Masa berlaku expires_at diperpanjang ke masa depan');
+        $hashLama = $pending->otp_hash;
         $pending->refresh();
         $this->assertTrue($pending->expires_at->isFuture());
+
+        $this->and('Kode OTP lama diganti dengan kode baru dan percobaan direset');
+        $this->assertNotSame($hashLama, $pending->otp_hash);
+        $this->assertFalse(Hash::check('111111', $pending->otp_hash));
+        $this->assertSame(0, $pending->attempts);
+    }
+
+    /**
+     * Skenario: Verifikasi OTP ditolak setelah batas 5 kali percobaan terlampaui
+     * @scenario Failed Verify Email OTP (too many attempts)
+     */
+    public function test_skenario_verifikasi_otp_ditolak_setelah_batas_percobaan(): void
+    {
+        $this->given('Data registrasi pending yang kodenya sudah 5 kali salah dimasukkan');
+        $email = 'max.attempt.' . uniqid() . '@medscribe.id';
+        PendingRegistration::create([
+            'nama_lengkap' => 'Tes Batas Percobaan',
+            'email'        => $email,
+            'role'         => 'dokter',
+            'hospital_id'  => $this->getDefaultHospital()->id,
+            'password'     => Hash::make('Rahasia@2026'),
+            'otp_hash'     => Hash::make('654321'),
+            'expires_at'   => now()->addMinutes(10),
+            'attempts'     => 5,
+            'max_attempts' => 5,
+            'last_sent_at' => now()->subMinutes(2),
+        ]);
+
+        $this->when('Pengguna memasukkan kode OTP yang benar');
+        $response = $this->post(route('verification.otp.verify'), [
+            'email' => $email,
+            'otp'   => '654321',
+        ]);
+
+        $this->then('Sistem menolak verifikasi karena batas percobaan terlampaui');
+        $response->assertSessionHasErrors(['otp' => 'Batas percobaan verifikasi telah terlampaui. Silakan minta kode verifikasi baru.']);
+
+        $this->and('Record pengguna belum dibuat');
+        $this->assertDatabaseMissing('pengguna', ['email' => $email]);
+    }
+
+    /**
+     * Skenario: Kirim ulang OTP ditolak bila belum lewat 60 detik
+     * @scenario Failed Resend Email OTP (within 60 seconds)
+     */
+    public function test_skenario_kirim_ulang_otp_ditolak_sebelum_60_detik(): void
+    {
+        $this->given('Data registrasi pending yang OTP-nya baru dikirim 10 detik lalu');
+        $email = 'cooldown.' . uniqid() . '@medscribe.id';
+        $pending = PendingRegistration::create([
+            'nama_lengkap' => 'Tes Cooldown',
+            'email'        => $email,
+            'role'         => 'perawat',
+            'hospital_id'  => $this->getDefaultHospital()->id,
+            'password'     => Hash::make('Rahasia@2026'),
+            'otp_hash'     => Hash::make('222222'),
+            'expires_at'   => now()->addMinutes(9),
+            'attempts'     => 0,
+            'max_attempts' => 5,
+            'last_sent_at' => now()->subSeconds(10),
+        ]);
+        $hashLama = $pending->otp_hash;
+
+        $this->when('Pengguna menekan "Kirim Ulang Kode"');
+        $response = $this->post(route('verification.otp.resend'), ['email' => $email]);
+
+        $this->then('Sistem menampilkan pesan "Mohon tunggu ... detik sebelum meminta kode baru."');
+        $response->assertSessionHasErrors('otp');
+        $this->assertMatchesRegularExpression(
+            '/^Mohon tunggu \d+ detik sebelum meminta kode baru\.$/',
+            session('errors')->first('otp')
+        );
+
+        $this->and('Kode OTP tidak berubah');
+        $this->assertSame($hashLama, $pending->fresh()->otp_hash);
     }
 }
 

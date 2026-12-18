@@ -24,8 +24,8 @@ class NurseStationPemeriksaanAwalBDDTest extends BDDTestCase
     }
 
     /**
-     * Skenario: Perawat mendaftarkan pasien baru ke antrean poliklinik
-     * @scenario Register New Patient and Initial Vital Signs Success
+     * Skenario: Perawat mendaftarkan pasien baru hanya dengan data identitas, lalu diarahkan ke form TTV
+     * @scenario Register New Patient with Identity Data Only
      */
     public function test_skenario_perawat_mendaftarkan_pasien_baru(): void
     {
@@ -139,14 +139,22 @@ class NurseStationPemeriksaanAwalBDDTest extends BDDTestCase
         ];
         $response = $this->actingAs($this->perawat)->post('/perawat/pemeriksaan-awal', $payload);
 
-        $this->then('Data pemeriksaan awal tersimpan dengan nilai yang sesuai');
+        $this->then('Data pemeriksaan awal tersimpan untuk kunjungan pasien ini dengan semua nilai yang diisi');
         $response->assertSessionDoesntHaveErrors();
         $response->assertRedirect(route('perawat.dashboard', ['antrean_id' => $antrean->id_antrean]));
         $response->assertSessionHas('status', 'Data berhasil disimpan!');
+        $kunjungan = Kunjungan::where('id_antrean', $antrean->id_antrean)->first();
+        $this->assertNotNull($kunjungan);
         $this->assertDatabaseHas('pemeriksaan_awal', [
-            'tekanan_darah' => '120/80',
-            'nadi'          => 80,
-            'suhu_tubuh'    => 36.8,
+            'id_kunjungan'     => $kunjungan->id_kunjungan,
+            'tekanan_darah'    => '120/80',
+            'nadi'             => 80,
+            'suhu_tubuh'       => 36.8,
+            'laju_pernapasan'  => 18,
+            'saturasi_oksigen' => 98,
+            'berat_badan'      => 65,
+            'tinggi_badan'     => 170,
+            'catatan'          => 'Pusing sejak kemarin malam',
         ]);
 
         $this->and('Status antrean pasien terupdate menjadi "Siap Periksa"');
@@ -154,8 +162,6 @@ class NurseStationPemeriksaanAwalBDDTest extends BDDTestCase
         $this->assertEquals('Siap Periksa', $antrean->status);
 
         $this->and('Komponen Objective pada Draf SOAP dokter otomatis terisi ringkasan TTV');
-        $kunjungan = Kunjungan::where('id_antrean', $antrean->id_antrean)->first();
-        $this->assertNotNull($kunjungan);
         $draf = DrafSoap::where('id_kunjungan', $kunjungan->id_kunjungan)->first();
         $this->assertNotNull($draf);
         $this->assertStringContainsString('TD 120/80', $draf->objective_text);
@@ -203,5 +209,173 @@ class NurseStationPemeriksaanAwalBDDTest extends BDDTestCase
         $this->and('Status antrean pasien diperbarui menjadi "Dibatalkan"');
         $antrean->refresh();
         $this->assertEquals('Dibatalkan', $antrean->status);
+    }
+
+    /**
+     * Skenario: Pasien darurat didaftarkan hanya dengan nama
+     * @scenario Register Emergency Patient with Name Only
+     */
+    public function test_skenario_pasien_darurat_didaftarkan_hanya_dengan_nama(): void
+    {
+        $this->given('Perawat aktif sedang login di Nurse Station');
+        $nama = 'Tn. X (tanpa identitas) ' . uniqid();
+
+        $this->when('Perawat mendaftarkan pasien baru hanya dengan mengisi nama lengkap');
+        $response = $this->actingAs($this->perawat)->post('/perawat/pasien-baru', [
+            'nama_pasien' => $nama,
+        ]);
+
+        $this->then('Pasien tersimpan tanpa umur dan jenis kelamin');
+        $response->assertSessionDoesntHaveErrors();
+        $pasien = Pasien::where('nama_pasien', $nama)->first();
+        $this->assertNotNull($pasien);
+        $this->assertNull($pasien->umur);
+        $this->assertNull($pasien->jenis_kelamin);
+        $this->assertNotEmpty($pasien->no_rekam_medis);
+
+        $this->and('Antrean berstatus "Menunggu TTV" terbuat untuk pasien tersebut');
+        $antrean = Antrean::where('id_pasien', $pasien->id_pasien)->first();
+        $this->assertNotNull($antrean);
+        $this->assertSame('Menunggu TTV', $antrean->status);
+
+        $this->and('Belum ada pemeriksaan awal maupun draf SOAP');
+        $kunjungan = Kunjungan::where('id_antrean', $antrean->id_antrean)->firstOrFail();
+        $this->assertDatabaseMissing('pemeriksaan_awal', ['id_kunjungan' => $kunjungan->id_kunjungan]);
+        $this->assertDatabaseMissing('draf_soap', ['id_kunjungan' => $kunjungan->id_kunjungan]);
+    }
+
+    /**
+     * Skenario: TTV pasien darurat disimpan tanpa berat badan, tinggi badan, dan catatan
+     * @scenario Record Vital Signs for an Emergency Patient
+     */
+    public function test_skenario_ttv_pasien_darurat_tanpa_data_opsional(): void
+    {
+        $this->given('Pasien antrean dengan status "Menunggu TTV"');
+        [, $antrean] = $this->createPasienDenganAntrean($this->perawat->hospital, 'Pasien Darurat TTV ' . uniqid());
+
+        $this->when('Perawat hanya mengisi TD, nadi, suhu, laju napas, dan SpO2 lalu menyimpan');
+        $response = $this->actingAs($this->perawat)->post('/perawat/pemeriksaan-awal', [
+            'id_antrean'       => $antrean->id_antrean,
+            'tekanan_darah'    => '90/60',
+            'nadi'             => 110,
+            'suhu_tubuh'       => 38.2,
+            'laju_pernapasan'  => 24,
+            'saturasi_oksigen' => 94,
+        ]);
+
+        $this->then('Pemeriksaan awal tersimpan tanpa berat badan, tinggi badan, dan catatan perawat');
+        $response->assertSessionDoesntHaveErrors();
+        $kunjungan = Kunjungan::where('id_antrean', $antrean->id_antrean)->firstOrFail();
+        $pemeriksaan = PemeriksaanAwal::where('id_kunjungan', $kunjungan->id_kunjungan)->first();
+        $this->assertNotNull($pemeriksaan);
+        $this->assertSame('90/60', $pemeriksaan->tekanan_darah);
+        $this->assertNull($pemeriksaan->berat_badan);
+        $this->assertNull($pemeriksaan->tinggi_badan);
+        $this->assertNull($pemeriksaan->catatan);
+
+        $this->and('Status antrean berubah menjadi "Siap Periksa"');
+        $this->assertSame('Siap Periksa', $antrean->fresh()->status);
+    }
+
+    /**
+     * Skenario: Kunjungan ulang pasien lama tanpa membuat No. RM baru, dan tidak bisa didaftarkan dua kali
+     * @scenario Register Repeat Visit for an Existing Patient
+     */
+    public function test_skenario_kunjungan_ulang_pasien_lama(): void
+    {
+        $this->given('Pasien "Rudi Hartono BDD" pernah terdaftar dan kunjungan terakhirnya sudah selesai');
+        [$pasien] = $this->createPasienDenganAntrean($this->perawat->hospital, 'Rudi Hartono BDD', 'Selesai');
+        $jumlahPasienAwal = Pasien::count();
+
+        $this->when('Perawat menekan "Daftarkan kunjungan" pada pasien tersebut');
+        $response = $this->actingAs($this->perawat)->post(route('perawat.pasien.kunjungan', $pasien->id_pasien));
+
+        $this->then('Antrean baru "Menunggu TTV" terbuat untuk pasien yang sama');
+        $antreanBaru = Antrean::where('id_pasien', $pasien->id_pasien)->where('status', 'Menunggu TTV')->first();
+        $this->assertNotNull($antreanBaru);
+        $response->assertRedirect(route('perawat.dashboard', ['antrean_id' => $antreanBaru->id_antrean]));
+        $response->assertSessionHas('status', 'Kunjungan Rudi Hartono BDD (No. RM ' . $pasien->no_rekam_medis . ') berhasil didaftarkan. Lanjutkan dengan mengisi TTV.');
+
+        $this->and('Tidak ada data pasien atau No. RM baru');
+        $this->assertSame($jumlahPasienAwal, Pasien::count());
+        $this->assertSame($pasien->no_rekam_medis, $pasien->fresh()->no_rekam_medis);
+
+        $this->when('Perawat menekan "Daftarkan kunjungan" lagi selagi antrean itu masih aktif');
+        $ulang = $this->actingAs($this->perawat)->post(route('perawat.pasien.kunjungan', $pasien->id_pasien));
+
+        $this->then('Sistem menampilkan peringatan bahwa pasien masih ada di antrean');
+        $ulang->assertSessionHas('warning', 'Rudi Hartono BDD masih ada di antrean (status: Menunggu TTV). Kunjungan baru bisa didaftarkan setelah antrean itu selesai.');
+
+        $this->and('Tidak ada antrean tambahan yang dibuat');
+        $this->assertSame(1, Antrean::where('id_pasien', $pasien->id_pasien)->where('status', 'Menunggu TTV')->count());
+    }
+
+    /**
+     * Skenario: Peringatan NIK ganda sebelum pasien baru disimpan
+     * @scenario Warning for Duplicate NIK
+     */
+    public function test_skenario_peringatan_nik_ganda(): void
+    {
+        $this->given('Pasien dengan NIK "3578019988770001" sudah terdaftar di rumah sakit perawat');
+        $pasienLama = Pasien::create([
+            'hospital_id'    => $this->perawat->hospital_id,
+            'no_rekam_medis' => 'NIK-' . uniqid(),
+            'nama_pasien'    => 'Pasien Lama NIK BDD',
+            'nik'            => '3578019988770001',
+        ]);
+
+        $this->when('Perawat mendaftarkan pasien baru "Pasien Kembar BDD" dengan NIK yang sama');
+        $data = ['nama_pasien' => 'Pasien Kembar BDD', 'nik' => '3578019988770001'];
+        $response = $this->actingAs($this->perawat)->post('/perawat/pasien-baru', $data);
+
+        $this->then('Pasien belum disimpan dan sistem menandai pasien serupa');
+        $this->assertDatabaseMissing('pasien', ['nama_pasien' => 'Pasien Kembar BDD']);
+        $response->assertSessionHas('pasien_serupa', [$pasienLama->id_pasien]);
+
+        $this->and('Halaman Nurse Station menampilkan peringatan "NIK atau No. BPJS ini sudah terdaftar"');
+        $this->actingAs($this->perawat)
+            ->withSession(['pasien_serupa' => [$pasienLama->id_pasien]])
+            ->get('/perawat/dashboard')
+            ->assertSee('NIK atau No. BPJS ini sudah terdaftar')
+            ->assertSee('Pasien Lama NIK BDD');
+
+        $this->when('Perawat menekan "Tetap daftarkan pasien baru"');
+        $lanjut = $this->actingAs($this->perawat)->post('/perawat/pasien-baru', $data + ['konfirmasi_duplikat' => '1']);
+
+        $this->then('Pasien baru tersimpan dengan No. RM yang berbeda');
+        $lanjut->assertSessionDoesntHaveErrors();
+        $pasienBaru = Pasien::where('nama_pasien', 'Pasien Kembar BDD')->first();
+        $this->assertNotNull($pasienBaru);
+        $this->assertNotSame($pasienLama->no_rekam_medis, $pasienBaru->no_rekam_medis);
+    }
+
+    /**
+     * Skenario: TTV ditolak bila formatnya salah atau field wajib kosong
+     * @scenario Vital Signs Rejected When Invalid
+     */
+    public function test_skenario_ttv_tidak_valid_ditolak(): void
+    {
+        $this->given('Pasien antrean dengan status "Menunggu TTV"');
+        [, $antrean] = $this->createPasienDenganAntrean($this->perawat->hospital, 'Pasien TTV Salah ' . uniqid());
+
+        $this->when('Perawat mengisi tekanan darah "120-80" dan mengosongkan SpO2');
+        $response = $this->actingAs($this->perawat)->post('/perawat/pemeriksaan-awal', [
+            'id_antrean'      => $antrean->id_antrean,
+            'tekanan_darah'   => '120-80',
+            'nadi'            => 80,
+            'suhu_tubuh'      => 36.5,
+            'laju_pernapasan' => 18,
+        ]);
+
+        $this->then('Sistem menampilkan pesan validasi untuk tekanan darah dan SpO2');
+        $response->assertSessionHasErrors([
+            'tekanan_darah'    => 'Format tekanan darah harus berupa sistol/diastol (contoh: 120/80).',
+            'saturasi_oksigen' => 'Saturasi oksigen (SpO2) wajib diisi.',
+        ]);
+
+        $this->and('Tidak ada pemeriksaan awal tersimpan dan antrean tetap "Menunggu TTV"');
+        $kunjunganIds = Kunjungan::where('id_antrean', $antrean->id_antrean)->pluck('id_kunjungan');
+        $this->assertSame(0, PemeriksaanAwal::whereIn('id_kunjungan', $kunjunganIds)->count());
+        $this->assertSame('Menunggu TTV', $antrean->fresh()->status);
     }
 }

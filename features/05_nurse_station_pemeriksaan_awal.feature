@@ -72,3 +72,32 @@ Feature: Nurse Station - Manajemen Antrean dan Input Pemeriksaan Awal TTV
     And the queue status should be updated to "Dibatalkan"
     And I should be redirected to "/perawat/dashboard?tab=pasien"
     And I should see the message "Registrasi pasien <nama pasien> (<nomor rekam medis>) berhasil dibatalkan."
+
+  Scenario: Register Repeat Visit for an Existing Patient
+    Given I am logged in as a nurse
+    And patient "Rudi Hartono BDD" was registered before and his last visit is finished
+    When I press "Daftarkan kunjungan" on that patient in the "Daftar Pasien" tab
+    Then a new queue entry with status "Menunggu TTV" should be created for the same patient
+    And no new patient or medical record number should be created
+    When I press "Daftarkan kunjungan" again while that queue entry is still active
+    Then I should see a warning that the patient is still in the queue
+    And no additional queue entry should be created
+
+  Scenario: Warning for Duplicate NIK
+    Given I am logged in as a nurse
+    And a patient with NIK "3578019988770001" is already registered at my hospital
+    When I register a new patient "Pasien Kembar BDD" with NIK "3578019988770001"
+    Then the patient should not be saved yet
+    And I should see the warning "NIK atau No. BPJS ini sudah terdaftar" with the similar patient
+    When I press "Tetap daftarkan pasien baru"
+    Then the new patient should be saved with a different medical record number
+
+  Scenario: Vital Signs Rejected When Invalid
+    Given I am logged in as a nurse
+    And a patient is in the queue with status "Menunggu TTV"
+    When I fill in "Tekanan Darah" with "120-80" and leave "SpO2" empty
+    And I press "Simpan data pemeriksaan"
+    Then I should see the error "Format tekanan darah harus berupa sistol/diastol (contoh: 120/80)."
+    And I should see the error "Saturasi oksigen (SpO2) wajib diisi."
+    And no initial examination should be saved
+    And the queue status should remain "Menunggu TTV"

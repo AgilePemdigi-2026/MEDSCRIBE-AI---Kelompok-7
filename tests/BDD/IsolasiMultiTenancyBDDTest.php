@@ -7,6 +7,8 @@ use App\Models\Hospital;
 use App\Models\Kunjungan;
 use App\Models\Pasien;
 use App\Models\Pengguna;
+use App\Models\RekamanAudio;
+use Illuminate\Http\UploadedFile;
 
 /**
  * BDD Test Suite: Fitur 04 - Isolasi Data Multi-Tenancy Berbasis Rumah Sakit
@@ -101,12 +103,12 @@ class IsolasiMultiTenancyBDDTest extends BDDTestCase
     }
 
     /**
-     * Skenario: Dokter Rumah Sakit A dilarang memproses rekaman konsultasi untuk pasien Rumah Sakit B
-     * @scenario Doctor Blocked from Processing Interview Recording for Other Hospital Patient
+     * Skenario: Dokter Rumah Sakit A dilarang mengunggah audio wawancara untuk pasien Rumah Sakit B
+     * @scenario Doctor Blocked from Uploading Interview Audio for Other Hospital Patient
      */
-    public function test_skenario_dokter_rs_a_dilarang_proses_rekaman_untuk_pasien_rs_b(): void
+    public function test_skenario_dokter_rs_a_dilarang_unggah_audio_untuk_pasien_rs_b(): void
     {
-        $this->given('Kunjungan pasien RS B sedang ditangani dokter RS B, dan dokter RS A memegang transkrip wawancara');
+        $this->given('Kunjungan pasien RS B sedang ditangani dokter RS B');
         $kunjunganB = Kunjungan::create([
             'hospital_id' => $this->hospitalB->id,
             'id_antrean'  => $this->antreanB->id_antrean,
@@ -116,10 +118,12 @@ class IsolasiMultiTenancyBDDTest extends BDDTestCase
             'status'      => 'Sedang Diperiksa',
         ]);
 
-        $this->when('Dokter RS A mengirim transkrip wawancara ke kunjungan milik RS B');
-        $response = $this->actingAs($this->dokterA)->postJson(route('dokter.interview.process', $kunjunganB), [
-            'realtime_transcript' => 'Pasien mengeluh demam sejak kemarin.',
-        ]);
+        $this->when('Dokter RS A mengunggah audio wawancara (beserta transkripnya) ke kunjungan milik RS B');
+        $response = $this->actingAs($this->dokterA)->post(route('dokter.interview.process', $kunjunganB), [
+            'realtime_transcript'  => 'Pasien mengeluh demam sejak kemarin.',
+            'accumulated_duration' => 30,
+            'audio'                => UploadedFile::fake()->create('wawancara.webm', 64, 'audio/webm'),
+        ], ['Accept' => 'application/json']);
 
         $this->then('Sistem menolak permintaan dengan status 403 Forbidden');
         $response->assertStatus(403);
@@ -134,12 +138,29 @@ class IsolasiMultiTenancyBDDTest extends BDDTestCase
      */
     public function test_skenario_dokter_rs_a_dilarang_streaming_audio_pasien_rs_b(): void
     {
-        $this->given('Dokter bertugas di RS A');
+        $this->given('Kunjungan pasien RS B memiliki rekaman audio wawancara');
+        $kunjunganB = Kunjungan::create([
+            'hospital_id' => $this->hospitalB->id,
+            'id_antrean'  => $this->antreanB->id_antrean,
+            'id_pasien'   => $this->pasienB->id_pasien,
+            'id_dokter'   => $this->dokterB->id_pengguna,
+            'tanggal'     => now()->toDateString(),
+            'status'      => 'Sedang Diperiksa',
+        ]);
+        RekamanAudio::create([
+            'id_kunjungan' => $kunjunganB->id_kunjungan,
+            'path_audio'   => 'audio/bdd-rs-b-' . uniqid() . '.webm',
+            'mime_type'    => 'audio/webm',
+            'file_size'    => 2048,
+            'status'       => 'completed',
+        ]);
+
         $this->when('Dokter RS A meminta file streaming audio dari antrean RS B');
         $response = $this->actingAs($this->dokterA)->get('/dokter/rekam-medis/' . $this->antreanB->id_antrean . '/audio-file');
 
-        $this->then('Sistem merespons dengan 403 Forbidden');
+        $this->then('Sistem merespons dengan 403 Forbidden karena isolasi rumah sakit, bukan karena audio tidak ada');
         $response->assertStatus(403);
+        $response->assertSee('Akses ditolak: Anda tidak memiliki wewenang untuk mengakses rekam medis dari rumah sakit lain.');
     }
 
     /**
@@ -156,10 +177,11 @@ class IsolasiMultiTenancyBDDTest extends BDDTestCase
         $response->assertStatus(403);
         $response->assertSee('Akses ditolak: Anda tidak berwenang membatalkan registrasi pasien rumah sakit lain.');
 
-        $this->and('Data pasien RS B tetap utuh di database');
-        $this->assertDatabaseHas('pasien', [
+        $this->and('Data pasien RS B tetap utuh di database (tidak terhapus lunak) dan antreannya tidak dibatalkan');
+        $this->assertNotSoftDeleted('pasien', [
             'id_pasien' => $this->pasienB->id_pasien,
         ]);
+        $this->assertSame('Siap Periksa', $this->antreanB->fresh()->status);
     }
 
     /**
@@ -169,7 +191,7 @@ class IsolasiMultiTenancyBDDTest extends BDDTestCase
     public function test_skenario_registrasi_pasien_baru_otomatis_terikat_ke_rumah_sakit_perawat(): void
     {
         $this->given('Perawat RS A yang sedang login');
-        $this->when('Perawat mendaftarkan pasien baru');
+        $this->when('Perawat mendaftarkan pasien baru "Bambang Sudarsono" hanya dengan data identitas');
         $response = $this->actingAs($this->perawatA)->post('/perawat/pasien-baru', [
             'nama_pasien'   => 'Bambang Sudarsono',
             'umur'          => 42,

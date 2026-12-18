@@ -182,5 +182,72 @@ class LupaResetPasswordBDDTest extends BDDTestCase
         $loginRes->assertRedirect('/dokter/dashboard');
         $this->assertAuthenticatedAs($user);
     }
+
+    /**
+     * Skenario: Verifikasi OTP reset password ditolak jika kode sudah kedaluwarsa
+     * @scenario Failed Verify Password Reset OTP (expired code)
+     */
+    public function test_skenario_verifikasi_otp_reset_password_gagal_jika_kedaluwarsa(): void
+    {
+        $this->given('Pengguna dengan kode OTP reset "789123" yang sudah kedaluwarsa');
+        $user = $this->createDokter();
+        $otpRecord = EmailOtp::create([
+            'user_id'      => $user->id_pengguna,
+            'email'        => $user->email,
+            'otp_hash'     => Hash::make('789123'),
+            'purpose'      => EmailOtp::PURPOSE_PASSWORD_RESET,
+            'expires_at'   => now()->subMinutes(5),
+            'attempts'     => 0,
+            'max_attempts' => 5,
+        ]);
+
+        $this->when('Pengguna memasukkan kode OTP "789123"');
+        $response = $this->post(route('password.otp.verify'), [
+            'email' => $user->email,
+            'otp'   => '789123',
+        ]);
+
+        $this->then('Sistem menolak verifikasi karena kode kedaluwarsa');
+        $response->assertSessionHasErrors(['otp' => 'Kode verifikasi telah kedaluwarsa. Silakan minta kode verifikasi baru.']);
+
+        $this->and('Kode OTP tidak ditandai telah dipakai');
+        $this->assertNull($otpRecord->fresh()->consumed_at);
+    }
+
+    /**
+     * Skenario: Reset password ditolak jika kata sandi baru kurang dari 8 karakter
+     * @scenario Failed Reset Password (password too short)
+     */
+    public function test_skenario_reset_password_ditolak_jika_terlalu_pendek(): void
+    {
+        $this->given('Pengguna telah memverifikasi OTP dan mendapatkan token reset');
+        $user = $this->createPerawat();
+        EmailOtp::create([
+            'user_id'      => $user->id_pengguna,
+            'email'        => $user->email,
+            'otp_hash'     => Hash::make('135790'),
+            'purpose'      => EmailOtp::PURPOSE_PASSWORD_RESET,
+            'expires_at'   => now()->addMinutes(10),
+            'attempts'     => 0,
+            'max_attempts' => 5,
+        ]);
+        $verify = $this->post(route('password.otp.verify'), ['email' => $user->email, 'otp' => '135790']);
+        parse_str((string) parse_url($verify->headers->get('Location'), PHP_URL_QUERY), $query);
+        $this->assertNotEmpty($query['token'] ?? null);
+
+        $this->when('Pengguna mengirim kata sandi baru "abc123" (6 karakter)');
+        $response = $this->post(route('password.update'), [
+            'email'                 => $user->email,
+            'token'                 => $query['token'],
+            'password'              => 'abc123',
+            'password_confirmation' => 'abc123',
+        ]);
+
+        $this->then('Sistem menampilkan error "Kata sandi minimal 8 karakter."');
+        $response->assertSessionHasErrors(['password' => 'Kata sandi minimal 8 karakter.']);
+
+        $this->and('Kata sandi lama tetap berlaku');
+        $this->assertTrue(Hash::check('password123', $user->fresh()->password));
+    }
 }
 

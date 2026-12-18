@@ -130,7 +130,9 @@ Artisan::command('test:bdd {--filter= : Filter skenario atau kelas pengujian BDD
 
     $esc = fn (string $text) => OutputFormatter::escape($text);
     $hitung = ['fitur_lulus' => 0, 'fitur_gagal' => 0, 'skenario_lulus' => 0, 'skenario_gagal' => 0,
-        'skenario_lewat' => 0, 'tanpa_test' => 0, 'langkah_lulus' => 0, 'langkah_gagal' => 0];
+        'skenario_lewat' => 0, 'tanpa_test' => 0, 'tanpa_skenario' => 0, 'langkah_lulus' => 0, 'langkah_gagal' => 0];
+    // Test yang judul @scenario-nya tidak ada di file .feature tidak dihitung lulus maupun gagal.
+    $testTanpaSkenario = [];
 
     foreach ($features as $file => $feature) {
         $skenarioFitur = $hasil[$file] ?? [];
@@ -152,6 +154,11 @@ Artisan::command('test:bdd {--filter= : Filter skenario atau kelas pengujian BDD
                     $hitung['tanpa_test']++;
                     $this->line("  <fg=yellow>Scenario: {$esc($judul)}  (belum ada test)</>");
                 }
+                continue;
+            }
+
+            if (! in_array($judul, $feature['scenarios'], true)) {
+                $testTanpaSkenario[] = [$file, $judul, $row];
                 continue;
             }
 
@@ -188,6 +195,22 @@ Artisan::command('test:bdd {--filter= : Filter skenario atau kelas pengujian BDD
         $this->newLine();
     }
 
+    // Kelas test yang merujuk file .feature yang tidak ada juga dianggap tanpa skenario.
+    foreach (array_diff_key($hasil, $features) as $sumber => $baris) {
+        foreach ($baris as $judul => $row) {
+            $testTanpaSkenario[] = [$sumber, $judul, $row];
+        }
+    }
+
+    if ($testTanpaSkenario !== []) {
+        $this->line('<fg=magenta;options=bold>Test tanpa skenario di file .feature (tidak dihitung lulus):</>');
+        foreach ($testTanpaSkenario as [$sumber, $judul, $row]) {
+            $hitung['tanpa_skenario']++;
+            $this->line("  <fg=magenta>@scenario {$esc($judul)}</>  <fg=gray># {$esc($sumber)} ({$esc($row['class'] ?? '')}, {$row['status']})</>");
+        }
+        $this->newLine();
+    }
+
     $jumlahTercatat = array_sum(array_map('count', $hasil));
     if ($exitCode !== 0 && $hitung['skenario_gagal'] === 0) {
         // PHPUnit gagal di luar skenario (mis. error PHP/koneksi database), tampilkan keluaran aslinya.
@@ -201,6 +224,9 @@ Artisan::command('test:bdd {--filter= : Filter skenario atau kelas pengujian BDD
         $hitung['skenario_lulus'], $hitung['skenario_gagal'], $hitung['skenario_lewat'],
         $hitung['tanpa_test'] ? ", {$hitung['tanpa_test']} belum ada test" : ''
     ));
+    if ($hitung['tanpa_skenario']) {
+        $this->line(sprintf('<fg=magenta>%d test tidak cocok dengan skenario mana pun</>', $hitung['tanpa_skenario']));
+    }
     $this->line(sprintf('%d langkah lulus, %d gagal', $hitung['langkah_lulus'], $hitung['langkah_gagal']));
     $this->line(sprintf('<fg=gray>%d skenario dijalankan dalam %.1fs</>', $jumlahTercatat, $totalDurasi));
     $this->newLine();

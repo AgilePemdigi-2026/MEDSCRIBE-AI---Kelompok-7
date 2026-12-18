@@ -42,8 +42,8 @@ Feature: Autentikasi Tenaga Medis (Login & Logout)
     And I am on the "/login" page
     When I fill in "Email" and "Kata Sandi" with the nurse's credentials
     And I press "Masuk ke Sistem"
-    Then I should remain a guest
-    And I should see the error "Akun Anda sedang dalam proses peninjauan persetujuan administratif rumah sakit."
+    Then I should be redirected to the account status page "/auth/pending"
+    And I should not be able to open "/perawat/dashboard"
 
   Scenario: Authenticated User Redirected From Login Page
     Given I am logged in as a doctor
@@ -83,3 +83,17 @@ Feature: Autentikasi Tenaga Medis (Login & Logout)
     When I press "Lewati dulu"
     Then I should be redirected to my dashboard
     And I should not be redirected to "/profil" again until I log out and log in again
+
+  Scenario: Login Locked After Too Many Failed Attempts
+    Given an approved and verified doctor account exists
+    And I have entered a wrong password 5 times within one minute
+    When I try to log in again with the correct password
+    Then I should remain a guest
+    And I should see an error starting with "Terlalu banyak percobaan masuk. Silakan tunggu"
+
+  Scenario: Google Login With Unregistered Email
+    Given I am on the "/login" page
+    When I press "Masuk dengan Google" and choose a Google account whose email is not registered
+    Then I should remain a guest
+    And I should be redirected to "/login"
+    And I should see the warning "Mohon maaf, email Google ini belum terdaftar di MedScribe AI. Silakan lakukan registrasi terlebih dahulu menggunakan formulir pendaftaran."

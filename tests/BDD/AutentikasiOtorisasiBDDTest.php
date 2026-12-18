@@ -133,9 +133,11 @@ class AutentikasiOtorisasiBDDTest extends BDDTestCase
             'password' => 'password123',
         ]);
 
-        $this->then('Sistem mengarahkan perawat ke halaman pemberitahuan pending');
-        $this->assertAuthenticated();
+        $this->then('Sistem mengarahkan perawat ke halaman status akun "/auth/pending"');
         $response->assertRedirect('/auth/pending');
+
+        $this->and('Perawat tidak dapat membuka dashboard perawat sebelum disetujui');
+        $this->get('/perawat/dashboard')->assertRedirect('/auth/pending');
     }
 
     /**
@@ -214,5 +216,93 @@ class AutentikasiOtorisasiBDDTest extends BDDTestCase
         $this->and('Pengguna diarahkan kembali ke halaman login');
         $response->assertRedirect('/login');
         $response->assertSessionHas('status', 'Anda telah berhasil keluar dari sistem MedScribe AI.');
+    }
+
+    /**
+     * Skenario: Tenaga medis tanpa No. SIP/SIPP diarahkan ke profil, dan "Lewati dulu" berlaku sampai login ulang
+     * @scenario Medical Staff without License Number Is Asked to Complete the Profile
+     */
+    public function test_skenario_tenaga_medis_tanpa_nomor_izin_diminta_melengkapi_profil(): void
+    {
+        $this->given('Akun perawat aktif tanpa No. SIPP');
+        $email = 'tanpa.sipp.' . uniqid() . '@medscribe.id';
+        $perawat = $this->createPerawat(['email' => $email, 'nomor_sip' => null]);
+
+        $this->when('Perawat login dengan akun tersebut');
+        $login = $this->post('/login', ['email' => $email, 'password' => 'password123']);
+
+        $this->then('Perawat diarahkan ke "/profil" dan melihat "Lengkapi profil Anda"');
+        $login->assertRedirect('/profil');
+        $this->get('/profil')->assertOk()->assertSee('Lengkapi profil Anda');
+
+        $this->when('Perawat menekan "Lewati dulu"');
+        $lewati = $this->post(route('profil.lewati'));
+
+        $this->then('Perawat diarahkan ke dashboard perawat');
+        $lewati->assertRedirect(route('perawat.dashboard'));
+
+        $this->and('Selama sesi yang sama perawat tidak diarahkan lagi ke "/profil"');
+        $this->get(route('perawat.dashboard'))->assertOk()->assertDontSee('Lengkapi profil Anda');
+
+        $this->and('Setelah logout dan login lagi, perawat kembali diarahkan ke "/profil"');
+        $this->post('/logout');
+        $this->post('/login', ['email' => $email, 'password' => 'password123'])->assertRedirect('/profil');
+        $this->assertAuthenticatedAs($perawat);
+    }
+
+    /**
+     * Skenario: Login dikunci sementara setelah 5 kali gagal dalam satu menit
+     * @scenario Login Locked After Too Many Failed Attempts
+     */
+    public function test_skenario_login_dikunci_setelah_terlalu_banyak_percobaan(): void
+    {
+        $this->given('Akun dokter aktif dan 5 kali percobaan login dengan kata sandi salah');
+        $email = 'dokter.throttle.' . uniqid() . '@medscribe.id';
+        $this->createDokter(['email' => $email]);
+        for ($i = 0; $i < 5; $i++) {
+            $this->post('/login', ['email' => $email, 'password' => 'salahTerus' . $i]);
+        }
+
+        $this->when('Dokter mencoba login lagi dengan kata sandi yang benar');
+        $response = $this->post('/login', ['email' => $email, 'password' => 'password123']);
+
+        $this->then('Dokter tetap berstatus tamu');
+        $this->assertGuest();
+
+        $this->and('Sistem menampilkan pesan "Terlalu banyak percobaan masuk. Silakan tunggu ..."');
+        $response->assertSessionHasErrors('email');
+        $this->assertStringStartsWith(
+            'Terlalu banyak percobaan masuk. Silakan tunggu',
+            session('errors')->first('email')
+        );
+    }
+
+    /**
+     * Skenario: Login Google ditolak untuk email yang belum terdaftar
+     * @scenario Google Login With Unregistered Email
+     */
+    public function test_skenario_login_google_dengan_email_belum_terdaftar(): void
+    {
+        $this->given('Akun Google dengan email yang belum terdaftar di MedScribe AI');
+        $googleUser = new \Laravel\Socialite\Two\User();
+        $googleUser->id = 'google-bdd-' . uniqid();
+        $googleUser->email = 'belum.terdaftar.' . uniqid() . '@gmail.com';
+        $googleUser->name = 'Pengguna Google Baru';
+        $googleUser->user = ['email_verified' => true];
+
+        $provider = \Mockery::mock('Laravel\Socialite\Two\GoogleProvider');
+        $provider->shouldReceive('stateless')->andReturnSelf();
+        $provider->shouldReceive('user')->andReturn($googleUser);
+        \Laravel\Socialite\Facades\Socialite::shouldReceive('driver')->with('google')->andReturn($provider);
+
+        $this->when('Pengguna menekan "Masuk dengan Google" dan memilih akun tersebut');
+        $response = $this->get('/auth/google/callback');
+
+        $this->then('Pengguna tetap berstatus tamu dan dikembalikan ke "/login"');
+        $this->assertGuest();
+        $response->assertRedirect('/login');
+
+        $this->and('Sistem menampilkan peringatan email Google belum terdaftar');
+        $response->assertSessionHas('warning', 'Mohon maaf, email Google ini belum terdaftar di MedScribe AI. Silakan lakukan registrasi terlebih dahulu menggunakan formulir pendaftaran.');
     }
 }
