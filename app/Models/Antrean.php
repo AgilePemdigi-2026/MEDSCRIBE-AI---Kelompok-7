@@ -13,6 +13,9 @@ class Antrean extends Model
     protected $primaryKey = 'id_antrean';
     public $timestamps = false;
 
+    /** Status antrean yang sudah tidak berjalan; pasien dengan antrean lain dianggap masih di antrean. */
+    public const STATUS_TIDAK_AKTIF = ['Selesai', 'Dibatalkan'];
+
     protected $fillable = [
         'hospital_id',
         'id_pasien',
@@ -50,6 +53,20 @@ class Antrean extends Model
                           $p->where('hospital_id', $hospitalId);
                       });
               });
+        });
+    }
+
+    /**
+     * Antrean yang relevan untuk hari ini (WIB): semua antrean tanggal hari ini,
+     * ditambah antrean hari sebelumnya yang belum selesai agar pasien tertunda tidak hilang.
+     */
+    public function scopeHariIni(Builder $query): Builder
+    {
+        $hariIni = now('Asia/Jakarta')->toDateString();
+
+        return $query->where(function ($q) use ($hariIni) {
+            $q->whereDate('tanggal_kunjungan', $hariIni)
+              ->orWhereNotIn('status', ['Selesai', 'Dibatalkan']);
         });
     }
 

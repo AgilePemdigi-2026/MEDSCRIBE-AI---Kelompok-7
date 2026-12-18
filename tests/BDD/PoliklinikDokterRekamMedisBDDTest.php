@@ -50,6 +50,7 @@ class PoliklinikDokterRekamMedisBDDTest extends BDDTestCase
             'nadi'            => 84,
             'suhu_tubuh'      => 37.2,
             'laju_pernapasan' => 20,
+            'saturasi_oksigen' => 98,
             'berat_badan'     => 68,
             'tinggi_badan'    => 170,
             'catatan'         => 'Keluhan batuk berdahak 4 hari',
@@ -103,9 +104,9 @@ class PoliklinikDokterRekamMedisBDDTest extends BDDTestCase
 
         $this->then('Halaman menampilkan nilai TTV dan catatan perawat');
         $response->assertStatus(200);
-        $response->assertSee('130/85');
-        $response->assertSee('37.2');
-        $response->assertSee('84');
+        $response->assertSee('<dt class="vital-label">Tekanan Darah</dt><dd class="vital-value">130/85<span class="vital-unit">mmHg</span>', false);
+        $response->assertSee('<dt class="vital-label">Nadi</dt><dd class="vital-value">84<span class="vital-unit">x/menit</span>', false);
+        $response->assertSee('<dt class="vital-label">Suhu</dt><dd class="vital-value">37.2<span class="vital-unit">°C</span>', false);
         $response->assertSee('Keluhan batuk berdahak 4 hari');
     }
 

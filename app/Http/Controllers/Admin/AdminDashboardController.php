@@ -44,7 +44,7 @@ class AdminDashboardController extends Controller
         $admin = $this->getAuthenticatedAdmin();
         $hospitalId = $admin->hospital_id;
         $hospital = $admin->hospital;
-        $today = Carbon::today()->toDateString();
+        $today = Carbon::today('Asia/Jakarta')->toDateString();
 
         // 1. KPI 1: Total Dokter Aktif (RS Terkait)
         $totalDokterAktif = Pengguna::where('hospital_id', $hospitalId)
@@ -103,9 +103,9 @@ class AdminDashboardController extends Controller
         $chartDates = [];
         $chartQueues = [];
         for ($i = 6; $i >= 0; $i--) {
-            $date = Carbon::today()->subDays($i);
+            $date = Carbon::today('Asia/Jakarta')->subDays($i);
             $dateStr = $date->toDateString();
-            $chartDates[] = $date->translatedFormat('d M');
+            $chartDates[] = $date->locale('id')->translatedFormat('d M');
             $chartQueues[] = Antrean::where('hospital_id', $hospitalId)
                 ->whereDate('tanggal_kunjungan', $dateStr)
                 ->where('status', '!=', 'Dibatalkan')
@@ -274,6 +274,8 @@ class AdminDashboardController extends Controller
             403,
             'Akses ditolak: Anda tidak memiliki wewenang mengelola staf rumah sakit lain.'
         );
+        // Aksi verifikasi/status hanya untuk tenaga medis, bukan sesama admin.
+        abort_unless($user->isDokter() || $user->isPerawat(), 403, 'Aksi ini hanya untuk akun dokter atau perawat.');
 
         // Jangan izinkan menyetujui akun yang sudah aktif
         if ($user->isActive()) {
@@ -318,6 +320,13 @@ class AdminDashboardController extends Controller
             403,
             'Akses ditolak: Anda tidak memiliki wewenang mengelola staf rumah sakit lain.'
         );
+        // Aksi verifikasi/status hanya untuk tenaga medis, bukan sesama admin.
+        abort_unless($user->isDokter() || $user->isPerawat(), 403, 'Aksi ini hanya untuk akun dokter atau perawat.');
+
+        // Penolakan hanya untuk pendaftaran yang masih menunggu verifikasi.
+        if (! $user->isPending()) {
+            return back()->with('info', "Akun {$user->nama_lengkap} tidak sedang menunggu verifikasi.");
+        }
 
         $validated = $request->validate([
             'reason' => ['required', 'string', 'min:5', 'max:500'],
@@ -363,6 +372,8 @@ class AdminDashboardController extends Controller
             403,
             'Akses ditolak: Anda tidak memiliki wewenang mengelola staf rumah sakit lain.'
         );
+        // Aksi verifikasi/status hanya untuk tenaga medis, bukan sesama admin.
+        abort_unless($user->isDokter() || $user->isPerawat(), 403, 'Aksi ini hanya untuk akun dokter atau perawat.');
 
         // Pencegahan bunuh diri akun admin
         abort_if(
@@ -370,6 +381,10 @@ class AdminDashboardController extends Controller
             403,
             'Anda tidak dapat menonaktifkan akun Admin Anda sendiri.'
         );
+
+        if (! $user->isActive()) {
+            return back()->with('info', "Akun {$user->nama_lengkap} tidak sedang aktif.");
+        }
 
         $validated = $request->validate([
             'reason' => ['required', 'string', 'min:5', 'max:500'],
@@ -415,6 +430,8 @@ class AdminDashboardController extends Controller
             403,
             'Akses ditolak: Anda tidak memiliki wewenang mengelola staf rumah sakit lain.'
         );
+        // Aksi verifikasi/status hanya untuk tenaga medis, bukan sesama admin.
+        abort_unless($user->isDokter() || $user->isPerawat(), 403, 'Aksi ini hanya untuk akun dokter atau perawat.');
 
         DB::transaction(function () use ($admin, $user) {
             $statusBefore = $user->approval_status ?? 'inactive';
@@ -488,6 +505,39 @@ class AdminDashboardController extends Controller
             ->count();
 
         return view('admin.hospital-info', compact('admin', 'hospital', 'dokterAktifCount', 'perawatAktifCount'));
+    }
+
+    /**
+     * Admin memperbarui alamat dan kontak RS-nya sendiri (untuk kop dokumen SOAP).
+     * Nama, kode SIRS, dan jenis tidak bisa diubah dari sini.
+     */
+    public function updateHospitalInfo(Request $request): RedirectResponse
+    {
+        $hospital = $this->getAuthenticatedAdmin()->hospital;
+
+        $validated = $request->validate([
+            'address'  => ['nullable', 'string', 'max:255'],
+            'city'     => ['required', 'string', 'max:100', 'regex:/\S/'],
+            'province' => ['required', 'string', 'max:100', 'regex:/\S/'],
+            'telepon'  => ['nullable', 'string', 'max:30', 'regex:/^[0-9+()\-\s]+$/'],
+            'email'    => ['nullable', 'email', 'max:100'],
+        ], [
+            'city.required'     => 'Kota/kabupaten wajib diisi.',
+            'city.regex'        => 'Kota/kabupaten tidak boleh hanya berisi spasi.',
+            'province.required' => 'Provinsi wajib diisi.',
+            'province.regex'    => 'Provinsi tidak boleh hanya berisi spasi.',
+            'address.max'       => 'Alamat maksimal 255 karakter.',
+            'telepon.regex'     => 'Telepon hanya boleh berisi angka, spasi, tanda kurung, +, dan tanda hubung.',
+            'email.email'       => 'Format email tidak valid.',
+        ]);
+
+        $hospital->update(collect($validated)
+            ->map(fn ($nilai) => is_string($nilai) && trim($nilai) !== '' ? trim($nilai) : null)
+            ->all());
+
+        return redirect()
+            ->route('admin.hospital.info')
+            ->with('status', 'Data fasilitas berhasil diperbarui.');
     }
 }
 

@@ -35,6 +35,7 @@ class Pengguna extends Authenticatable
         'email',
         'email_verified_at',
         'role',
+        'nomor_sip',
         'hospital_id',
         'approval_status',
         'password',
@@ -217,6 +218,90 @@ class Pengguna extends Authenticatable
     public function getPeranAttribute(): ?string
     {
         return $this->role;
+    }
+
+    /**
+     * Inisial dari dua kata pertama nama untuk avatar ("Dewi Pratiwi" -> "DP").
+     */
+    public function getInisialAttribute(): string
+    {
+        $initials = collect(preg_split('/\s+/', trim((string) $this->nama_lengkap)))
+            ->filter()
+            ->take(2)
+            ->map(fn (string $word) => mb_strtoupper(mb_substr($word, 0, 1)))
+            ->implode('');
+
+        return $initials !== '' ? $initials : 'U';
+    }
+
+    /**
+     * Label peran yang ditampilkan ke pengguna.
+     */
+    public function getPeranLabelAttribute(): string
+    {
+        return match ($this->role) {
+            'dokter'  => 'Dokter',
+            'perawat' => 'Perawat',
+            'admin'   => 'Administrator RS',
+            default   => ucfirst((string) $this->role),
+        };
+    }
+
+    /**
+     * Nama nomor izin praktik sesuai peran: SIP untuk dokter, SIPP untuk perawat.
+     * Keduanya disimpan di kolom nomor_sip.
+     */
+    public function getLabelNomorIzinAttribute(): string
+    {
+        return $this->isPerawat() ? 'No. SIPP' : 'No. SIP';
+    }
+
+    /**
+     * Riwayat nomor izin praktik per rumah sakit.
+     */
+    public function izinPraktik(): HasMany
+    {
+        return $this->hasMany(IzinPraktik::class, 'id_pengguna', 'id_pengguna');
+    }
+
+    /**
+     * Nomor izin praktik di rumah sakit tertentu: nomor aktif kalau masih bertugas di sana,
+     * kalau sudah pindah diambil dari riwayat terakhir di RS itu. Tanpa RS (data lama), nomor aktif.
+     */
+    public function nomorIzinDi(?int $hospitalId): ?string
+    {
+        if (! $hospitalId) {
+            return filled($this->nomor_sip) ? $this->nomor_sip : null;
+        }
+
+        if ((int) $this->hospital_id === (int) $hospitalId && filled($this->nomor_sip)) {
+            return $this->nomor_sip;
+        }
+
+        return $this->izinPraktik()->where('hospital_id', $hospitalId)->value('nomor_sip');
+    }
+
+    /**
+     * Simpan nomor izin aktif ke riwayat RS tempat bertugas sekarang.
+     */
+    public function catatIzinPraktik(): void
+    {
+        if (! $this->hospital_id || blank($this->nomor_sip)) {
+            return;
+        }
+
+        IzinPraktik::updateOrCreate(
+            ['id_pengguna' => $this->id_pengguna, 'hospital_id' => $this->hospital_id],
+            ['nomor_sip' => $this->nomor_sip]
+        );
+    }
+
+    /**
+     * Tenaga medis aktif yang belum mengisi nomor izin praktik.
+     */
+    public function perluLengkapiProfil(): bool
+    {
+        return ($this->isDokter() || $this->isPerawat()) && blank($this->nomor_sip);
     }
 
     /**

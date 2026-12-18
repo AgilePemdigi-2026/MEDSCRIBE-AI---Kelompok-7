@@ -31,6 +31,7 @@ class ForgotPasswordTest extends TestCase
                 'password'          => Hash::make('oldPassword123'),
             ]
         );
+        $this->user->update(['nomor_sip' => '503/1004/SIP-D/2026']);
     }
 
     /**
@@ -41,7 +42,7 @@ class ForgotPasswordTest extends TestCase
         $response = $this->get(route('password.request'));
 
         $response->assertStatus(200);
-        $response->assertSee('Lupa Password?');
+        $response->assertSee('Lupa Kata Sandi?');
         $response->assertSee('Masukkan alamat email yang terdaftar untuk menerima kode verifikasi.');
         $response->assertSee('Kirim Kode Verifikasi');
     }

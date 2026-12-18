@@ -1,9 +1,12 @@
 <?php
 
 use App\Http\Controllers\Admin\AdminDashboardController;
+use App\Http\Controllers\Admin\MutasiController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\DokterController;
+use App\Http\Controllers\DokterPasienController;
+use App\Http\Controllers\ProfilController;
 use App\Http\Controllers\ForgotPasswordController;
 use App\Http\Controllers\Icd10Controller;
 use App\Http\Controllers\InterviewAudioController;
@@ -66,6 +69,7 @@ Route::middleware(['auth', 'prevent-back-history'])->group(function () {
     // Halaman pemberitahuan status akun tenaga medis
     Route::get('/auth/pending', [AuthController::class, 'showPendingNotice'])->name('auth.pending');
     Route::get('/auth/rejected', [AuthController::class, 'showRejectedNotice'])->name('auth.rejected');
+    Route::post('/auth/rejected/daftar-ulang', [AuthController::class, 'reapplyAfterRejection'])->name('auth.rejected.reapply');
     Route::get('/auth/inactive', [AuthController::class, 'showInactiveNotice'])->name('auth.inactive');
 
     // Entry point router peran
@@ -84,6 +88,20 @@ Route::middleware(['auth', 'prevent-back-history'])->group(function () {
         Route::match(['post', 'patch'], '/admin/tenaga-medis/{user}/aktifkan', [AdminDashboardController::class, 'reactivateStaff'])->name('admin.staff.reactivate');
         Route::get('/admin/aktivitas', [AdminDashboardController::class, 'activities'])->name('admin.activities');
         Route::get('/admin/profil-rs', [AdminDashboardController::class, 'hospitalInfo'])->name('admin.hospital.info');
+        Route::put('/admin/profil-rs', [AdminDashboardController::class, 'updateHospitalInfo'])->name('admin.hospital.update');
+        Route::get('/admin/mutasi', [MutasiController::class, 'index'])->name('admin.mutasi');
+        Route::post('/admin/mutasi/tarik', [MutasiController::class, 'tarik'])->name('admin.mutasi.tarik');
+        Route::post('/admin/tenaga-medis/{user}/mutasi', [MutasiController::class, 'lepas'])->name('admin.mutasi.lepas');
+        Route::post('/admin/mutasi/{mutasi}/setujui', [MutasiController::class, 'setujui'])->name('admin.mutasi.setujui');
+        Route::post('/admin/mutasi/{mutasi}/tolak', [MutasiController::class, 'tolak'])->name('admin.mutasi.tolak');
+        Route::post('/admin/mutasi/{mutasi}/batal', [MutasiController::class, 'batal'])->name('admin.mutasi.batal');
+    });
+
+    // Profil tenaga medis (nama bergelar dan No. SIP/SIPP), dipakai dokter dan perawat
+    Route::middleware(['role:dokter,perawat', 'account.active'])->group(function () {
+        Route::get('/profil', [ProfilController::class, 'edit'])->name('profil');
+        Route::put('/profil', [ProfilController::class, 'update'])->name('profil.update');
+        Route::post('/profil/lewati', [ProfilController::class, 'lewati'])->name('profil.lewati');
     });
 
     // Area Khusus Dokter Poliklinik (Otorisasi: role dokter & akun aktif)
@@ -104,6 +122,8 @@ Route::middleware(['auth', 'prevent-back-history'])->group(function () {
         Route::post('/dokter/kunjungan/{kunjungan}/finalisasi', [DokterController::class, 'finalizeRekamMedis'])->name('dokter.rekam-medis.finalisasi');
         Route::get('/dokter/kunjungan/{kunjungan}/soap/preview', [DokterController::class, 'previewSoap'])->name('dokter.soap.preview');
         Route::get('/dokter/icd10', [Icd10Controller::class, 'index'])->name('dokter.icd10.index');
+        Route::get('/dokter/pasien', [DokterPasienController::class, 'index'])->name('dokter.pasien.index');
+        Route::get('/dokter/pasien/{id}', [DokterPasienController::class, 'show'])->name('dokter.pasien.show');
         Route::get('/dokter/rekam-medis/{id_antrean}', [DokterController::class, 'showRekamMedis'])->name('dokter.rekam-medis');
         Route::get('/dokter/rekam-medis/{id_antrean}/audio-file', [DokterController::class, 'streamAudio'])->name('dokter.rekam-medis.stream-audio');
     });
@@ -114,6 +134,8 @@ Route::middleware(['auth', 'prevent-back-history'])->group(function () {
         Route::post('/perawat/pemeriksaan-awal', [PemeriksaanAwalController::class, 'store'])->name('perawat.pemeriksaan.store');
         Route::post('/perawat/pasien-baru', [PemeriksaanAwalController::class, 'storePasienBaru'])->name('perawat.pasien.store');
         Route::get('/perawat/pasien/{id}', [PemeriksaanAwalController::class, 'showPasien'])->name('perawat.pasien.show');
+        Route::post('/perawat/pasien/{id}/kunjungan', [PemeriksaanAwalController::class, 'daftarkanKunjungan'])->name('perawat.pasien.kunjungan');
+        Route::put('/perawat/pasien/{id}', [PemeriksaanAwalController::class, 'updatePasien'])->name('perawat.pasien.update');
         Route::delete('/perawat/pasien/{id}', [PemeriksaanAwalController::class, 'destroyPasien'])->name('perawat.pasien.destroy');
     });
 });

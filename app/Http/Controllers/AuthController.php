@@ -427,7 +427,29 @@ class AuthController extends Controller
             return redirect()->route('auth.inactive');
         }
 
-        // 3. Akun Aktif: Arahkan ke dashboard operasional sesuai peran klinis
+        // Mutasi yang baru disetujui: beri tahu sekali saat masuk pertama di RS baru.
+        $mutasiBaru = \App\Models\MutasiTenagaMedis::with('rsTujuan')
+            ->where('id_pengguna', $user->id_pengguna)
+            ->where('status', \App\Models\MutasiTenagaMedis::DISETUJUI)
+            ->whereNull('dilihat_staf_at')
+            ->latest('diputuskan_at')
+            ->first();
+        if ($mutasiBaru) {
+            session()->flash('info', 'Anda sekarang bertugas di ' . $mutasiBaru->rsTujuan->hospital_name . '. '
+                . 'Isi ' . $user->label_nomor_izin . ' untuk tempat praktik baru begitu nomornya terbit.');
+            \App\Models\MutasiTenagaMedis::where('id_pengguna', $user->id_pengguna)
+                ->where('status', \App\Models\MutasiTenagaMedis::DISETUJUI)
+                ->whereNull('dilihat_staf_at')
+                ->update(['dilihat_staf_at' => now()]);
+        }
+
+        // 3. Akun aktif yang belum mengisi No. SIP/SIPP: buka profil dulu.
+        //    Bisa dilewati, tapi hanya untuk sesi login ini.
+        if ($user->perluLengkapiProfil() && ! session(ProfilController::SESSION_LEWATI)) {
+            return redirect()->route('profil');
+        }
+
+        // 4. Akun Aktif: Arahkan ke dashboard operasional sesuai peran klinis
         if ($user->isDokter()) {
             return redirect()->intended(route('dokter.dashboard'));
         }
@@ -481,6 +503,31 @@ class AuthController extends Controller
         $hospital = $user->hospital;
 
         return view('auth.rejected', compact('user', 'hospital'));
+    }
+
+    /**
+     * Pendaftar yang ditolak menghapus akunnya sendiri agar email dan akun Google-nya
+     * bisa dipakai mendaftar ulang. Akun ditolak belum pernah aktif, jadi tidak punya
+     * data klinis. Riwayat penolakan tetap ada di admin_audit_logs (nama dan peran).
+     */
+    public function reapplyAfterRejection(Request $request): RedirectResponse
+    {
+        $user = Auth::user();
+
+        if (! $user->isRejected()) {
+            return $this->redirectBasedOnRole($user);
+        }
+
+        $email = $user->email;
+
+        Auth::logout();
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+
+        $user->delete();
+
+        return redirect()->route('register')
+            ->with('status', "Akun lama untuk {$email} sudah dihapus. Silakan daftar ulang dengan data yang sudah diperbaiki.");
     }
 
     /**

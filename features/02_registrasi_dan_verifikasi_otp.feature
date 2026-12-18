@@ -63,3 +63,18 @@ Feature: Registrasi Akun Tenaga Medis dan Verifikasi OTP Email
     When I press "Kirim Ulang Kode"
     Then I should see the message "Kode verifikasi baru telah dikirimkan ke email Anda."
     And the new OTP code should have a validity period in the future
+
+  Scenario: Failed Verify Email OTP (too many attempts)
+    Given I have a pending registration whose OTP code has already been entered wrongly 5 times
+    And I am on the "/verify-email-otp" page
+    When I fill in "Kode Verifikasi (6 Digit)" with the correct code
+    And I press "Verifikasi Email"
+    Then I should see the error "Batas percobaan verifikasi telah terlampaui. Silakan minta kode verifikasi baru."
+    And my account should not be created
+
+  Scenario: Failed Resend Email OTP (within 60 seconds)
+    Given I have a pending registration whose last OTP was sent 10 seconds ago
+    And I am on the "/verify-email-otp" page
+    When I press "Kirim Ulang Kode"
+    Then I should see an error starting with "Mohon tunggu"
+    And the OTP code should not be changed

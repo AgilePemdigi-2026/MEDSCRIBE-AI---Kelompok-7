@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\StorePasienPemeriksaanRequest;
+use App\Http\Requests\UpdatePasienIdentitasRequest;
 use App\Models\Antrean;
 use App\Models\DrafSoap;
 use App\Models\Hospital;
@@ -31,6 +32,7 @@ class PemeriksaanAwalController extends Controller
 
         // === BAGIAN 1: Daftar Antrean Aktif (Panel Kiri) Terisolasi Berdasarkan Rumah Sakit ===
         $antreanQuery = Antrean::forHospital($hospitalId)
+            ->hariIni()
             ->with(['pasien', 'hospital'])
             ->whereHas('pasien')
             ->where('status', '!=', 'Dibatalkan')
@@ -85,7 +87,7 @@ class PemeriksaanAwalController extends Controller
         $filterTanggal = $request->query('tanggal');
 
         $pasienQuery = Pasien::forHospital($hospitalId)
-            ->with('hospital')
+            ->with(['hospital', 'antreanAktif'])
             ->orderBy('created_at', 'desc')
             ->orderBy('id_pasien', 'desc');
 
@@ -97,15 +99,16 @@ class PemeriksaanAwalController extends Controller
             });
         }
 
-        // Filter tanggal berdasarkan created_at (tanggal registrasi)
-        if ($filterTahun) {
-            $pasienQuery->whereYear('created_at', $filterTahun);
-        }
-        if ($filterBulan) {
-            $pasienQuery->whereMonth('created_at', $filterBulan);
-        }
-        if ($filterTanggal) {
-            $pasienQuery->whereDay('created_at', $filterTanggal);
+        // Filter tanggal registrasi dalam WIB. created_at tersimpan UTC, sedangkan No. RM
+        // dibuat dari tanggal WIB; tanpa konversi, pasien jam 00.00-07.00 WIB masuk tanggal kemarin.
+        $sqlite = DB::connection()->getDriverName() === 'sqlite';
+        $bagianTanggalWib = fn (string $bagian) => $sqlite
+            ? "CAST(strftime('" . ['YEAR' => '%Y', 'MONTH' => '%m', 'DAY' => '%d'][$bagian] . "', datetime(created_at, '+7 hours')) AS INTEGER)"
+            : "{$bagian}(DATE_ADD(created_at, INTERVAL 7 HOUR))";
+        foreach (['YEAR' => $filterTahun, 'MONTH' => $filterBulan, 'DAY' => $filterTanggal] as $bagian => $nilai) {
+            if ($nilai) {
+                $pasienQuery->whereRaw($bagianTanggalWib($bagian) . ' = ?', [(int) $nilai]);
+            }
         }
 
         // Eager load relasi terakhir
@@ -116,14 +119,14 @@ class PemeriksaanAwalController extends Controller
         $tahunTersedia = Pasien::forHospital($hospitalId)
             ->whereNotNull('created_at')
             ->pluck('created_at')
-            ->map(fn ($tanggal) => \Illuminate\Support\Carbon::parse($tanggal)->year)
+            ->map(fn ($tanggal) => \Illuminate\Support\Carbon::parse($tanggal)->timezone('Asia/Jakarta')->year)
             ->unique()
             ->sortDesc()
             ->values();
 
         // Jika tidak ada tahun tersedia, tambahkan tahun saat ini
         if ($tahunTersedia->isEmpty()) {
-            $tahunTersedia = collect([now()->year]);
+            $tahunTersedia = collect([now('Asia/Jakarta')->year]);
         }
 
         // Tentukan tab aktif
@@ -132,7 +135,18 @@ class PemeriksaanAwalController extends Controller
         // Daftar rumah sakit aktif untuk konteks pemilihan jika dibutuhkan
         $activeHospitals = Hospital::active()->orderBy('hospital_name')->get();
 
+        // Peringatan NIK/BPJS ganda dari storePasienBaru(): pasien lama yang mungkin sama orangnya.
+        $pasienSerupa = collect();
+        if ($idSerupa = session('pasien_serupa')) {
+            $pasienSerupa = Pasien::forHospital($hospitalId)
+                ->with('antreanAktif')
+                ->whereIn('id_pasien', (array) $idSerupa)
+                ->orderByDesc('id_pasien')
+                ->get();
+        }
+
         return view('dashboard.perawat', compact(
+            'pasienSerupa',
             'user',
             'daftarAntrean',
             'pasienTerpilih',
@@ -165,9 +179,12 @@ class PemeriksaanAwalController extends Controller
             'nadi'            => ['required', 'integer', 'min:30', 'max:250'],
             'suhu_tubuh'      => ['required', 'numeric', 'min:30', 'max:45'],
             'laju_pernapasan' => ['required', 'integer', 'min:5', 'max:60'],
-            'berat_badan'     => ['required', 'numeric', 'min:1', 'max:300'],
-            'tinggi_badan'    => ['required', 'numeric', 'min:30', 'max:250'],
-            'catatan'         => ['required', 'string', 'max:1000'],
+            // SpO2 cukup dijepit di jari, jadi tetap bisa diukur pada pasien yang tidak sadar.
+            'saturasi_oksigen' => ['required', 'integer', 'min:50', 'max:100'],
+            // BB/TB dan catatan boleh kosong: pasien darurat belum tentu bisa ditimbang atau ditanya.
+            'berat_badan'     => ['nullable', 'numeric', 'min:1', 'max:300'],
+            'tinggi_badan'    => ['nullable', 'numeric', 'min:30', 'max:250'],
+            'catatan'         => ['nullable', 'string', 'max:1000'],
         ], [
             'id_antrean.required'      => 'Pasien antrean wajib dipilih.',
             'id_antrean.exists'        => 'Data antrean tidak ditemukan di sistem.',
@@ -185,11 +202,17 @@ class PemeriksaanAwalController extends Controller
             'laju_pernapasan.integer'  => 'Laju pernapasan harus berupa bilangan bulat.',
             'laju_pernapasan.min'      => 'Laju pernapasan minimal 5 x/menit.',
             'laju_pernapasan.max'      => 'Laju pernapasan maksimal 60 x/menit.',
-            'berat_badan.required'     => 'Berat badan wajib diisi.',
+            'saturasi_oksigen.required' => 'Saturasi oksigen (SpO2) wajib diisi.',
+            'saturasi_oksigen.integer' => 'Saturasi oksigen harus berupa bilangan bulat.',
+            'saturasi_oksigen.min'     => 'Saturasi oksigen minimal 50%.',
+            'saturasi_oksigen.max'     => 'Saturasi oksigen maksimal 100%.',
             'berat_badan.numeric'      => 'Berat badan harus berupa angka numerik.',
-            'tinggi_badan.required'    => 'Tinggi badan wajib diisi.',
             'tinggi_badan.numeric'     => 'Tinggi badan harus berupa angka numerik.',
-            'catatan.required'         => 'Catatan awal perawat wajib diisi.',
+            'berat_badan.min'          => 'Berat badan minimal 1 kg.',
+            'berat_badan.max'          => 'Berat badan maksimal 300 kg.',
+            'tinggi_badan.min'         => 'Tinggi badan minimal 30 cm.',
+            'tinggi_badan.max'         => 'Tinggi badan maksimal 250 cm.',
+            'catatan.max'              => 'Catatan perawat maksimal 1000 karakter.',
         ]);
 
         $antrean = Antrean::with('pasien')->findOrFail($validated['id_antrean']);
@@ -242,38 +265,60 @@ class PemeriksaanAwalController extends Controller
                     'tekanan_darah_sistolik'  => $sistolik,
                     'tekanan_darah_diastolik' => $diastolik,
                     'suhu_tubuh'              => (float) $validated['suhu_tubuh'],
+                    'saturasi_oksigen'        => (int) $validated['saturasi_oksigen'],
                     'nadi'                    => (int) $validated['nadi'],
                     'laju_pernapasan'         => (int) $validated['laju_pernapasan'],
-                    'berat_badan'             => (float) $validated['berat_badan'],
-                    'tinggi_badan'            => (float) $validated['tinggi_badan'],
-                    'catatan'                 => trim($validated['catatan']),
+                    'berat_badan'             => filled($validated['berat_badan'] ?? null) ? (float) $validated['berat_badan'] : null,
+                    'tinggi_badan'            => filled($validated['tinggi_badan'] ?? null) ? (float) $validated['tinggi_badan'] : null,
+                    'catatan'                 => filled($validated['catatan'] ?? null) ? trim($validated['catatan']) : null,
                 ]
             );
 
-            // 4. Perbarui status antrean pasien menjadi 'Siap Periksa' (REQ-8)
-            $antrean->update([
-                'status' => 'Siap Periksa',
-            ]);
+            // 4. Antrean yang menunggu TTV menjadi 'Siap Periksa' (REQ-8). Koreksi TTV saat pasien
+            //    sudah diperiksa dokter tidak mengembalikan antrean ke 'Siap Periksa'.
+            if (blank($antrean->status) || $antrean->status === 'Menunggu TTV') {
+                $antrean->update(['status' => 'Siap Periksa']);
+            }
 
             // 5. Integrasi otomatis ke komponen Objective pada Draf SOAP dokter (REQ-10)
             $suhuFormatted = str_replace('.', ',', (string) round($validated['suhu_tubuh'], 1));
-            $formattedObjective = sprintf(
-                'TD %s mmHg, Nadi %d x/menit, Suhu %s°C, RR %d x/menit, BB %g kg, TB %g cm',
-                $validated['tekanan_darah'],
-                $validated['nadi'],
-                $suhuFormatted,
-                $validated['laju_pernapasan'],
-                $validated['berat_badan'],
-                $validated['tinggi_badan']
-            );
+            // Urutan: TD, Nadi, Suhu, RR, SpO2, lalu BB/TB kalau diisi.
+            $objectiveParts = [
+                sprintf('TD %s mmHg', $validated['tekanan_darah']),
+                sprintf('Nadi %d x/menit', $validated['nadi']),
+                sprintf('Suhu %s°C', $suhuFormatted),
+                sprintf('RR %d x/menit', $validated['laju_pernapasan']),
+                sprintf('SpO2 %d%%', $validated['saturasi_oksigen']),
+            ];
+            if (filled($validated['berat_badan'] ?? null)) {
+                $objectiveParts[] = sprintf('BB %g kg', $validated['berat_badan']);
+            }
+            if (filled($validated['tinggi_badan'] ?? null)) {
+                $objectiveParts[] = sprintf('TB %g cm', $validated['tinggi_badan']);
+            }
+            $formattedObjective = implode(', ', $objectiveParts);
 
-            DrafSoap::updateOrCreate(
-                ['id_kunjungan' => $kunjungan->id_kunjungan],
-                [
+            // Ringkasan TTV hanya ditulis ke draf yang belum disusun dokter/AI (stub Objektif).
+            // Draf yang sudah berisi tidak ditimpa agar temuan pemeriksaan fisik dokter tidak hilang;
+            // SoapDraftPreparer akan menandainya perlu ditinjau karena snapshot TTV berubah.
+            $draf = DrafSoap::where('id_kunjungan', $kunjungan->id_kunjungan)->first();
+            $drafMasihStub = $draf
+                && is_null($draf->source_transcript_hash)
+                && blank($draf->subjective_text)
+                && blank($draf->assessment_text)
+                && blank($draf->plan_text);
+
+            if (! $draf) {
+                DrafSoap::create([
+                    'id_kunjungan'   => $kunjungan->id_kunjungan,
                     'id_pengguna'    => $kunjungan->id_dokter,
                     'objective_text' => $formattedObjective,
-                ]
-            );
+                ]);
+            } elseif ($drafMasihStub) {
+                $draf->update(['objective_text' => $formattedObjective]);
+            } else {
+                $draf->update(['needs_review' => true]);
+            }
 
             // Perubahan TTV membuat verifikasi sebelumnya perlu ditinjau ulang.
             \App\Models\Finalisasi::where('id_kunjungan', $kunjungan->id_kunjungan)->update([
@@ -307,45 +352,62 @@ class PemeriksaanAwalController extends Controller
     }
 
     /**
-     * Memproses registrasi pasien baru + input TTV dalam satu transaksi terisolasi rumah sakit.
-     * Menghasilkan ID pasien format YYYYMMDD-NNN secara atomik.
+     * Registrasi pasien baru (data diri saja) dalam rumah sakit perawat.
+     * Antrean dibuat dengan status "Menunggu TTV"; TTV diisi lewat store().
+     * No. RM berformat YYYYMMDD-NNN.
      */
     public function storePasienBaru(StorePasienPemeriksaanRequest $request): RedirectResponse
     {
         $validated = $request->validated();
         $user = Auth::user();
 
-        // Tentukan rumah sakit pendaftaran: perawat terikat pada rumah sakit tempatnya bertugas
+        // Perawat terikat pada rumah sakit tempatnya bertugas
         $hospitalId = $user->hospital_id ?? ($validated['hospital_id'] ?? null);
+
+        // Umur dari form diutamakan (bisa perkiraan); kalau kosong, hitung dari tanggal lahir.
+        $umur = $validated['umur'] ?? null;
+        if ($umur === null && filled($validated['tanggal_lahir'] ?? null)) {
+            $umur = (int) Carbon::parse($validated['tanggal_lahir'], 'Asia/Jakarta')->diffInYears(Carbon::now('Asia/Jakarta'));
+        }
+
+        // NIK/BPJS yang sudah dipakai pasien lain di RS ini kemungkinan besar pasien lama yang datang lagi.
+        // Hanya peringatan: perawat bisa memilih mendaftarkan kunjungan pasien lama, atau tetap lanjut
+        // (mis. NIK salah ketik di data lama, atau keadaan darurat).
+        if (! $request->boolean('konfirmasi_duplikat')) {
+            $pasienSerupa = $this->cariPasienSerupa($validated['nik'] ?? null, $validated['no_bpjs'] ?? null, $hospitalId);
+            if ($pasienSerupa->isNotEmpty()) {
+                return back()
+                    ->withInput()
+                    ->with('pasien_serupa', $pasienSerupa->pluck('id_pasien')->all());
+            }
+        }
 
         try {
             DB::beginTransaction();
 
-            // 1. Generate ID pasien (no_rekam_medis) format YYYYMMDD-NNN secara atomik
             $today = Carbon::now('Asia/Jakarta');
-            $datePrefix = $today->format('Ymd');
+            $noRekamMedis = $this->generatePatientId($today->format('Ymd'), $hospitalId);
 
-            $noRekamMedis = $this->generatePatientId($datePrefix, $hospitalId);
-
-            // 2. Simpan data pasien dengan hospital_id
             $pasien = Pasien::create([
                 'hospital_id'    => $hospitalId,
                 'no_rekam_medis' => $noRekamMedis,
-                'nama_pasien'    => $validated['nama_pasien'],
-                'umur'           => (int) $validated['umur'],
-                'jenis_kelamin'  => $validated['jenis_kelamin'],
+                'nama_pasien'    => trim($validated['nama_pasien']),
+                'tanggal_lahir'  => $validated['tanggal_lahir'] ?? null,
+                'umur'           => $umur,
+                'jenis_kelamin'  => $validated['jenis_kelamin'] ?? null,
+                'nik'            => $validated['nik'] ?? null,
+                'no_bpjs'        => $validated['no_bpjs'] ?? null,
+                'no_hp'          => $validated['no_hp'] ?? null,
             ]);
 
-            // 3. Buat antrean untuk pasien baru dengan hospital_id
             $antrean = Antrean::create([
                 'hospital_id'       => $hospitalId,
                 'id_pasien'         => $pasien->id_pasien,
                 'tanggal_kunjungan' => $today->toDateString(),
-                'status'            => 'Siap Periksa',
+                'status'            => 'Menunggu TTV',
             ]);
 
-            // 4. Buat kunjungan dengan hospital_id
-            $kunjungan = Kunjungan::create([
+            Kunjungan::create([
                 'hospital_id' => $hospitalId,
                 'id_antrean'  => $antrean->id_antrean,
                 'id_pasien'   => $pasien->id_pasien,
@@ -353,52 +415,12 @@ class PemeriksaanAwalController extends Controller
                 'status'      => 'Menunggu Dokter',
             ]);
 
-            // 5. Simpan data TTV / Pemeriksaan Awal
-            $tekananDarah = $validated['tekanan_darah_sistolik'] . '/' . $validated['tekanan_darah_diastolik'];
-
-            PemeriksaanAwal::create([
-                'id_kunjungan'            => $kunjungan->id_kunjungan,
-                'id_perawat'              => Auth::id(),
-                'tekanan_darah'           => $tekananDarah,
-                'tekanan_darah_sistolik'  => (int) $validated['tekanan_darah_sistolik'],
-                'tekanan_darah_diastolik' => (int) $validated['tekanan_darah_diastolik'],
-                'suhu_tubuh'              => (float) $validated['suhu_tubuh'],
-                'saturasi_oksigen'        => (int) $validated['saturasi_oksigen'],
-                'nadi'                    => (int) $validated['nadi'],
-                'laju_pernapasan'         => (int) $validated['laju_pernapasan'],
-                'berat_badan'             => isset($validated['berat_badan']) ? (float) $validated['berat_badan'] : null,
-                'tinggi_badan'            => isset($validated['tinggi_badan']) ? (float) $validated['tinggi_badan'] : null,
-                'catatan'                 => $validated['catatan'] ?? null,
-            ]);
-
-            // 6. Buat Draf SOAP Objective otomatis
-            $suhuFormatted = str_replace('.', ',', (string) round($validated['suhu_tubuh'], 1));
-            $objectiveParts = [
-                sprintf('TD %s mmHg', $tekananDarah),
-                sprintf('Nadi %d x/menit', $validated['nadi']),
-                sprintf('Suhu %s°C', $suhuFormatted),
-                sprintf('RR %d x/menit', $validated['laju_pernapasan']),
-                sprintf('SpO2 %d%%', $validated['saturasi_oksigen']),
-            ];
-
-            if (!empty($validated['berat_badan'])) {
-                $objectiveParts[] = sprintf('BB %g kg', $validated['berat_badan']);
-            }
-            if (!empty($validated['tinggi_badan'])) {
-                $objectiveParts[] = sprintf('TB %g cm', $validated['tinggi_badan']);
-            }
-
-            DrafSoap::create([
-                'id_kunjungan'   => $kunjungan->id_kunjungan,
-                'id_pengguna'    => null,
-                'objective_text' => implode(', ', $objectiveParts),
-            ]);
-
             DB::commit();
 
+            // Langsung buka form TTV pasien ini di tab antrean.
             return redirect()
-                ->route('perawat.dashboard', ['tab' => 'pasien'])
-                ->with('status', 'Pasien berhasil didaftarkan dengan ID: ' . $noRekamMedis)
+                ->route('perawat.dashboard', ['antrean_id' => $antrean->id_antrean])
+                ->with('status', 'Pasien berhasil didaftarkan dengan No. RM ' . $noRekamMedis . '. Lanjutkan dengan mengisi TTV.')
                 ->with('new_patient_id', $noRekamMedis);
 
         } catch (\Throwable $e) {
@@ -413,13 +435,105 @@ class PemeriksaanAwalController extends Controller
     }
 
     /**
+     * Kunjungan ulang pasien lama: membuat antrean ("Menunggu TTV") dan kunjungan baru untuk
+     * pasien yang sudah terdaftar, tanpa membuat data pasien atau No. RM baru. Riwayat
+     * kunjungan sebelumnya tetap tersambung karena memakai id_pasien yang sama.
+     */
+    public function daftarkanKunjungan(int $id): RedirectResponse
+    {
+        $user = Auth::user();
+        $pasien = Pasien::findOrFail($id);
+
+        if ($user->hospital_id && $pasien->hospital_id && (int) $pasien->hospital_id !== (int) $user->hospital_id) {
+            abort(403, 'Akses ditolak: Anda tidak memiliki wewenang mendaftarkan kunjungan pasien dari rumah sakit lain.');
+        }
+
+        $hospitalId = $user->hospital_id ?? $pasien->hospital_id;
+
+        try {
+            DB::beginTransaction();
+
+            // Kunci baris pasien agar dua klik bersamaan tidak membuat dua antrean.
+            Pasien::whereKey($pasien->id_pasien)->lockForUpdate()->first();
+
+            $antreanBerjalan = Antrean::where('id_pasien', $pasien->id_pasien)
+                ->whereNotIn('status', Antrean::STATUS_TIDAK_AKTIF)
+                ->orderByDesc('id_antrean')
+                ->first();
+
+            if ($antreanBerjalan) {
+                DB::rollBack();
+
+                return redirect()
+                    ->route('perawat.dashboard', ['antrean_id' => $antreanBerjalan->id_antrean])
+                    ->with('warning', $pasien->nama_pasien . ' masih ada di antrean (status: ' . $antreanBerjalan->status . '). Kunjungan baru bisa didaftarkan setelah antrean itu selesai.');
+            }
+
+            $today = Carbon::now('Asia/Jakarta');
+
+            $antrean = Antrean::create([
+                'hospital_id'       => $hospitalId,
+                'id_pasien'         => $pasien->id_pasien,
+                'tanggal_kunjungan' => $today->toDateString(),
+                'status'            => 'Menunggu TTV',
+            ]);
+
+            Kunjungan::create([
+                'hospital_id' => $hospitalId,
+                'id_antrean'  => $antrean->id_antrean,
+                'id_pasien'   => $pasien->id_pasien,
+                'tanggal'     => $today->toDateString(),
+                'status'      => 'Menunggu Dokter',
+            ]);
+
+            DB::commit();
+
+            return redirect()
+                ->route('perawat.dashboard', ['antrean_id' => $antrean->id_antrean])
+                ->with('status', 'Kunjungan ' . $pasien->nama_pasien . ' (No. RM ' . $pasien->no_rekam_medis . ') berhasil didaftarkan. Lanjutkan dengan mengisi TTV.');
+
+        } catch (\Throwable $e) {
+            DB::rollBack();
+
+            return back()->withErrors([
+                'error' => 'Gagal mendaftarkan kunjungan: ' . $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
+     * Pasien di rumah sakit yang sama dengan NIK atau No. BPJS yang sama.
+     *
+     * @return \Illuminate\Support\Collection<int, Pasien>
+     */
+    private function cariPasienSerupa(?string $nik, ?string $noBpjs, ?int $hospitalId)
+    {
+        if (blank($nik) && blank($noBpjs)) {
+            return collect();
+        }
+
+        return Pasien::forHospital($hospitalId)
+            ->where(function ($q) use ($nik, $noBpjs) {
+                if (filled($nik)) {
+                    $q->orWhere('nik', $nik);
+                }
+                if (filled($noBpjs)) {
+                    $q->orWhere('no_bpjs', $noBpjs);
+                }
+            })
+            ->orderByDesc('id_pasien')
+            ->limit(5)
+            ->get();
+    }
+
+    /**
      * Menampilkan detail pasien dan riwayat pemeriksaan.
      * Menerapkan validasi Multi-Tenancy rumah sakit.
      */
     public function showPasien(int $id): View
     {
         $user = Auth::user();
-        $pasien = Pasien::with('hospital')->findOrFail($id);
+        $pasien = Pasien::with(['hospital', 'antreanAktif'])->findOrFail($id);
 
         if ($user->hospital_id && $pasien->hospital_id && (int) $pasien->hospital_id !== (int) $user->hospital_id) {
             abort(403, 'Akses ditolak: Anda tidak memiliki wewenang untuk melihat data pasien dari rumah sakit lain.');
@@ -433,6 +547,42 @@ class PemeriksaanAwalController extends Controller
             ->get();
 
         return view('dashboard.pasien-detail', compact('user', 'pasien', 'riwayatKunjungan'));
+    }
+
+    /**
+     * Memperbaiki identitas pasien (nama, tanggal lahir, umur, jenis kelamin, kontak, NIK, BPJS).
+     * No. RM dan rumah sakit tetap. Menerapkan validasi Multi-Tenancy rumah sakit.
+     */
+    public function updatePasien(UpdatePasienIdentitasRequest $request, int $id): RedirectResponse
+    {
+        $user = Auth::user();
+        $pasien = Pasien::findOrFail($id);
+
+        if ($user->hospital_id && $pasien->hospital_id && (int) $pasien->hospital_id !== (int) $user->hospital_id) {
+            abort(403, 'Akses ditolak: Anda tidak memiliki wewenang untuk mengubah data pasien dari rumah sakit lain.');
+        }
+
+        $validated = $request->validated();
+
+        // Sama dengan registrasi: umur dari form diutamakan, kalau kosong dihitung dari tanggal lahir.
+        $umur = $validated['umur'] ?? null;
+        if ($umur === null && filled($validated['tanggal_lahir'] ?? null)) {
+            $umur = (int) Carbon::parse($validated['tanggal_lahir'], 'Asia/Jakarta')->diffInYears(Carbon::now('Asia/Jakarta'));
+        }
+
+        $pasien->update([
+            'nama_pasien'   => trim($validated['nama_pasien']),
+            'tanggal_lahir' => $validated['tanggal_lahir'] ?? null,
+            'umur'          => $umur,
+            'jenis_kelamin' => $validated['jenis_kelamin'] ?? null,
+            'nik'           => $validated['nik'] ?? null,
+            'no_bpjs'       => $validated['no_bpjs'] ?? null,
+            'no_hp'         => $validated['no_hp'] ?? null,
+        ]);
+
+        return redirect()
+            ->route('perawat.pasien.show', $pasien->id_pasien)
+            ->with('status', 'Identitas pasien ' . $pasien->nama_pasien . ' berhasil diperbarui.');
     }
 
     /**
@@ -470,11 +620,16 @@ class PemeriksaanAwalController extends Controller
             $q->where('id_pasien', $pasien->id_pasien);
         })->exists();
 
+        // Kunjungan yang sudah difinalisasi berstatus "Final" (bukan "Selesai"), atau terkunci lewat tabel finalisasi.
+        $statusSelesai = ['Selesai', Kunjungan::STATUS_FINALISASI, 'Terkunci'];
         $hasCompletedVisit = Kunjungan::where('id_pasien', $pasien->id_pasien)
-            ->where('status', 'Selesai')
+            ->where(function ($q) use ($statusSelesai) {
+                $q->whereIn('status', $statusSelesai)
+                  ->orWhereHas('finalisasi', fn ($f) => $f->where('FINAL', true));
+            })
             ->exists();
 
-        if ($hasTtv && $hasCompletedVisit) {
+        if ($hasCompletedVisit) {
             if ($request->wantsJson() || $request->ajax()) {
                 return response()->json([
                     'success' => false,
@@ -505,7 +660,7 @@ class PemeriksaanAwalController extends Controller
 
             // 3. Batalkan kunjungan pasien yang belum selesai
             Kunjungan::where('id_pasien', $pasien->id_pasien)
-                ->where('status', '!=', 'Selesai')
+                ->whereNotIn('status', $statusSelesai)
                 ->update(['status' => 'Dibatalkan']);
 
             if (!$hasTtv) {

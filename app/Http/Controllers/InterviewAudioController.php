@@ -209,6 +209,15 @@ class InterviewAudioController extends Controller
             ], 500);
         }
 
+        // generateAndSave menangkap galat AI sendiri (draf lama dipertahankan dan ditandai gagal),
+        // jadi galatnya dibaca dari hasil, bukan dari exception.
+        if (! empty($soapResult['generationError'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menyusun Draf SOAP dengan AI: ' . $soapResult['generationError'],
+            ], 500);
+        }
+
         return response()->json([
             'success' => true,
             'message' => 'Draf SOAP berhasil dibuat. Silakan tinjau hasilnya sebelum melanjutkan.',

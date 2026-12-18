@@ -41,6 +41,6 @@ Feature: Isolasi Data Multi-Tenancy Berbasis Rumah Sakit
 
   Scenario: New Patient Automatically Bound to the Nurse's Hospital
     Given I am logged in as the nurse of RS A
-    When I register a new patient "Bambang Sudarsono" with complete initial vital signs
+    When I register a new patient "Bambang Sudarsono" with identity data only
     Then the patient should be saved without validation errors
     And the patient should belong to RS A

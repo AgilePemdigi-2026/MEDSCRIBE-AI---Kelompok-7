@@ -46,3 +46,19 @@ Feature: Lupa dan Reset Password via OTP
     And I should be redirected to "/login"
     And I should see the message "Password berhasil diperbarui. Silakan login menggunakan password baru Anda."
     And I should be able to log in with the new password
+
+  Scenario: Failed Verify Password Reset OTP (expired code)
+    Given I have a password reset OTP code "789123" that has expired
+    And I am on the "/forgot-password/verify-otp" page
+    When I fill in "Kode Verifikasi (6 Digit)" with "789123"
+    And I press "Verifikasi Kode & Lanjutkan"
+    Then I should see the error "Kode verifikasi telah kedaluwarsa. Silakan minta kode verifikasi baru."
+    And the OTP code should not be marked as used
+
+  Scenario: Failed Reset Password (password too short)
+    Given I have verified my password reset OTP and received a reset token
+    And I am on the "/reset-password" page
+    When I fill in "Password Baru" and "Konfirmasi Password Baru" with "abc123"
+    And I press "Simpan Password Baru"
+    Then I should see the error "Kata sandi minimal 8 karakter."
+    And my old password should still work

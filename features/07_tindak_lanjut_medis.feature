@@ -36,7 +36,7 @@ Feature: Kelola Tindak Lanjut Medis (E-Resep dan Rujukan Lab)
     Then I should see the message "Resep obat berhasil disimpan."
     And both medicines should be saved in one follow-up for the patient
     And the visit status should be "Resep Tersimpan"
-    And the medical record page should show the follow-up type "Resep Obat" with "Paracetamol" and "Amoksisilin"
+    And the medical record page should show the follow-up type "E-Resep" with "Paracetamol" and "Amoksisilin"
 
   Scenario: Save Laboratory Referral
     Given the patient's SOAP draft has been verified
@@ -47,7 +47,7 @@ Feature: Kelola Tindak Lanjut Medis (E-Resep dan Rujukan Lab)
     Then I should see the message "Rujukan lab berhasil disimpan."
     And the referral should record the examination "Darah Lengkap" with LOINC code "58410-2"
     And the visit status should be "Rujukan Lab Tersimpan"
-    And the medical record page should show "Rujukan Laboratorium" with "58410-2"
+    And the medical record page should show the follow-up type "Rujukan Lab" with "58410-2"
 
   Scenario: Save E-Prescription and Laboratory Referral Together
     Given the patient's SOAP draft has been verified
@@ -57,7 +57,7 @@ Feature: Kelola Tindak Lanjut Medis (E-Resep dan Rujukan Lab)
     Then I should see the message "Resep obat dan rujukan lab berhasil disimpan."
     And the prescription and the referral should be saved in the same follow-up
     And the visit status should be "Rujukan Lab & Resep Tersimpan"
-    And the medical record page should show the follow-up type "Resep Obat + Rujukan Lab"
+    And the medical record page should show the follow-up type "E-Resep + Rujukan Lab"
 
   Scenario: Finish Visit Without Further Action
     Given the patient's SOAP draft has been verified

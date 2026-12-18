@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 class Pasien extends Model
@@ -23,6 +24,9 @@ class Pasien extends Model
         'umur',
         'tanggal_lahir',
         'jenis_kelamin',
+        'nik',
+        'no_bpjs',
+        'no_hp',
         'cancelled_by',
         'cancellation_reason',
     ];
@@ -35,6 +39,38 @@ class Pasien extends Model
         'updated_at'    => 'datetime',
         'deleted_at'    => 'datetime',
     ];
+
+    /**
+     * Usia dalam tahun: kolom umur (bisa perkiraan) diutamakan, lalu tanggal lahir.
+     * Null kalau keduanya kosong. Umur 0 (bayi) tetap dianggap terisi.
+     */
+    public function getUsiaAttribute(): ?int
+    {
+        if ($this->umur !== null) {
+            return (int) $this->umur;
+        }
+
+        return $this->tanggal_lahir?->age;
+    }
+
+    /**
+     * Usia siap tampil: "36 tahun", atau "5 bulan" untuk bayi yang tanggal lahirnya diketahui.
+     */
+    public function getUsiaLabelAttribute(): ?string
+    {
+        $usia = $this->usia;
+        if ($usia === null) {
+            return null;
+        }
+
+        if ($usia === 0 && $this->tanggal_lahir) {
+            return $this->tanggal_lahir->diffInMonths(now()) < 1
+                ? (int) $this->tanggal_lahir->diffInDays(now()) . ' hari'
+                : (int) $this->tanggal_lahir->diffInMonths(now()) . ' bulan';
+        }
+
+        return $usia === 0 ? 'Di bawah 1 tahun' : $usia . ' tahun';
+    }
 
     /**
      * Relasi ke rumah sakit tempat pasien terdaftar.
@@ -58,6 +94,16 @@ class Pasien extends Model
     public function antrean(): HasMany
     {
         return $this->hasMany(Antrean::class, 'id_pasien', 'id_pasien');
+    }
+
+    /**
+     * Antrean pasien yang masih berjalan (belum selesai atau dibatalkan), tanggal berapa pun.
+     * Dipakai agar pasien lama tidak didaftarkan dua kali ke antrean.
+     */
+    public function antreanAktif(): HasOne
+    {
+        return $this->hasOne(Antrean::class, 'id_pasien', 'id_pasien')
+            ->ofMany(['id_antrean' => 'max'], fn ($q) => $q->whereNotIn('status', Antrean::STATUS_TIDAK_AKTIF));
     }
 
     public function kunjungan(): HasMany

@@ -47,7 +47,16 @@ class DokterController extends Controller
                 ->with('warning', 'Data pasien tidak ditemukan atau telah dibatalkan.');
         }
 
-        // 2. Hubungkan atau buat kunjungan aktif untuk antrean ini
+        // 2. Antrean yang sudah selesai/dibatalkan tanpa kunjungan tidak punya berkas.
+        //    Jangan membuat kunjungan baru dari sini (dulu "Lihat Berkas" membuat kunjungan kosong).
+        if (in_array($antrean->status, ['Selesai', 'Dibatalkan'], true)
+            && ! Kunjungan::where('id_antrean', $antrean->id_antrean)->exists()) {
+            return redirect()
+                ->route('dokter.dashboard')
+                ->with('warning', 'Antrean ini sudah ' . strtolower($antrean->status) . ' dan tidak memiliki berkas rekam medis.');
+        }
+
+        // 3. Hubungkan atau buat kunjungan aktif untuk antrean ini
         $kunjungan = Kunjungan::firstOrCreate(
             ['id_antrean' => $antrean->id_antrean],
             [
@@ -127,7 +136,18 @@ class DokterController extends Controller
         $idKunjunganCode = $prefix.'-'.$tglStr.'-'.str_pad($antrean->id_antrean, 3, '0', STR_PAD_LEFT);
 
         $pasien = $antrean->pasien;
-        $umur = $pasien->umur ?: ($pasien->tanggal_lahir ? Carbon::parse($pasien->tanggal_lahir)->age : null);
+        $umur = $pasien->usia_label;
+
+        // Kunjungan lain pasien ini, sebagai riwayat singkat di samping pemeriksaan.
+        $riwayatQuery = Kunjungan::where('id_pasien', $pasien->id_pasien)
+            ->where('id_kunjungan', '!=', $kunjungan->id_kunjungan);
+        $jumlahRiwayat = (clone $riwayatQuery)->count();
+        $riwayatKunjungan = $riwayatQuery
+            ->with(['drafSoap', 'finalisasi'])
+            ->orderByDesc('tanggal')
+            ->orderByDesc('id_kunjungan')
+            ->limit(5)
+            ->get();
 
         // 7. Katalog ICD-10: saran AI, label kode terpilih, dan sumber isian
         $icd10Catalog = app(Icd10Catalog::class);
@@ -158,7 +178,9 @@ class DokterController extends Controller
             'saranIcd10',
             'icd10Label',
             'icd10LabelResmi',
-            'icd10Ic10'
+            'icd10Ic10',
+            'riwayatKunjungan',
+            'jumlahRiwayat'
         ));
     }
 
@@ -303,14 +325,16 @@ class DokterController extends Controller
             abort(403, 'Akses ditolak: Hanya dokter poliklinik yang berwenang memfinalisasi rekam medis.');
         }
 
-        $this->authorizeKunjungan($kunjungan, $user->id_pengguna);
-
+        // Cek RS dulu: authorizeKunjungan() bisa menetapkan dokter ke kunjungan yang belum punya dokter,
+        // jadi tidak boleh terjadi untuk kunjungan RS lain.
         if ($user->hospital_id) {
             $targetHospitalId = $kunjungan->hospital_id ?? $kunjungan->pasien?->hospital_id;
             if ($targetHospitalId && (int) $targetHospitalId !== (int) $user->hospital_id) {
                 abort(403, 'Akses ditolak: Anda tidak memiliki wewenang untuk memfinalisasi rekam medis dari rumah sakit lain.');
             }
         }
+
+        $this->authorizeKunjungan($kunjungan, $user->id_pengguna);
 
         if ($kunjungan->isFinalized()) {
             if ($request->wantsJson()) {
@@ -366,7 +390,11 @@ class DokterController extends Controller
             return redirect()->route('dokter.rekam-medis', ['id_antrean' => $kunjungan->id_antrean])->with('error', $msg);
         }
 
-        DB::transaction(function () use ($kunjungan, $user, $request) {
+        DB::transaction(function () use ($kunjungan, $user, $request, $pemeriksaanAwal) {
+            // Nomor izin dibekukan saat final: dokumen tidak ikut berubah kalau profil berubah atau
+            // dokter/perawat dimutasi. Perawat yang sudah pindah RS diambil dari riwayat izinnya di RS ini.
+            $hospitalId = $kunjungan->hospital_id ?? $kunjungan->pasien?->hospital_id;
+
             $kunjungan->finalisasi()->updateOrCreate(
                 ['id_kunjungan' => $kunjungan->id_kunjungan],
                 [
@@ -376,6 +404,8 @@ class DokterController extends Controller
                     'finalized_at' => now(),
                     'finalized_by' => $user->id_pengguna,
                     'catatan_finalisasi' => $request->input('catatan_finalisasi'),
+                    'sip_dokter' => $user->nomorIzinDi($hospitalId),
+                    'sipp_perawat' => $pemeriksaanAwal->perawat?->nomorIzinDi($hospitalId),
                 ]
             );
 
@@ -410,8 +440,8 @@ class DokterController extends Controller
             abort(403, 'Akses ditolak: Hanya dokter poliklinik yang berwenang melihat preview rekam medis.');
         }
 
-        $this->authorizeKunjungan($kunjungan, $user->id_pengguna);
-
+        // Cek RS dulu: authorizeKunjungan() bisa menetapkan dokter ke kunjungan yang belum punya dokter,
+        // jadi tidak boleh terjadi untuk kunjungan RS lain.
         if ($user->hospital_id) {
             $targetHospitalId = $kunjungan->hospital_id ?? $kunjungan->pasien?->hospital_id;
             if ($targetHospitalId && (int) $targetHospitalId !== (int) $user->hospital_id) {
@@ -419,8 +449,11 @@ class DokterController extends Controller
             }
         }
 
-        // Ketentuan Keamanan & Konsistensi: Dokumen SOAP hanya dapat dipratinjau jika sudah final
+        // Rekam medis final bersifat baca-saja, jadi boleh dibuka semua dokter RS yang sama
+        // sebagai riwayat pasien. Yang belum final tetap hanya untuk dokter pemeriksanya.
         if (! $kunjungan->isFinalized()) {
+            $this->authorizeKunjungan($kunjungan, $user->id_pengguna);
+
             return redirect()
                 ->to(route('dokter.rekam-medis', ['id_antrean' => $kunjungan->id_antrean]) . '#finalisasi')
                 ->with('warning', 'Pratinjau SOAP hanya tersedia setelah rekam medis berhasil disetujui dan difinalisasi.');
@@ -447,6 +480,12 @@ class DokterController extends Controller
 
         $dokterPemeriksa = $kunjungan->dokter ?? $user;
         $finalizedDoctor = $finalisasi?->finalizedBy ?? $dokterPemeriksa;
+
+        // Nomor izin yang dicetak: salinan saat finalisasi. Rekam medis lama yang belum punya salinan
+        // memakai nomor di RS kunjungan ini (bukan nomor di RS baru kalau orangnya sudah dimutasi).
+        $hospitalKunjungan = $kunjungan->hospital_id ?? $pasien?->hospital_id;
+        $sipDokter = $finalisasi?->sip_dokter ?? $finalizedDoctor?->nomorIzinDi($hospitalKunjungan);
+        $sippPerawat = $finalisasi?->sipp_perawat ?? $pemeriksaanAwal?->perawat?->nomorIzinDi($hospitalKunjungan);
         // finalized_at disimpan dalam zona aplikasi (UTC); label "WIB" butuh konversi ke Asia/Jakarta.
         $waktuFinal = ($finalisasi?->finalized_at ? Carbon::parse($finalisasi->finalized_at, 'UTC') : Carbon::now())
             ->timezone('Asia/Jakarta')->locale('id')->isoFormat('D MMMM Y, HH:mm') . ' WIB';
@@ -459,7 +498,16 @@ class DokterController extends Controller
         $prefix = $kunjungan->hospital?->hospital_code ? 'RS'.$kunjungan->hospital->hospital_code : 'RSUA';
         $idKunjunganCode = $prefix.'-'.$tglStr.'-'.str_pad($antrean?->id_antrean ?? $kunjungan->id_kunjungan, 3, '0', STR_PAD_LEFT);
 
-        $umur = $pasien->umur ?: ($pasien->tanggal_lahir ? Carbon::parse($pasien->tanggal_lahir)->age : null);
+        $umur = $pasien->usia_label;
+
+        // Dibuka dari riwayat pasien, atau oleh dokter lain: kembali ke halaman riwayat, bukan ke pemeriksaan.
+        $kembaliKeRiwayat = $request->query('kembali') === 'pasien'
+            || (int) $kunjungan->id_dokter !== (int) $user->id_pengguna
+            || ! $antrean;
+        $kembaliUrl = $kembaliKeRiwayat
+            ? route('dokter.pasien.show', $pasien->id_pasien)
+            : route('dokter.rekam-medis', $antrean->id_antrean) . '#finalisasi';
+        $kembaliLabel = $kembaliKeRiwayat ? 'Kembali ke riwayat pasien' : 'Kembali ke rekam medis';
 
         $icdDescription = null;
         if ($draf?->kode_icd10) {
@@ -480,12 +528,16 @@ class DokterController extends Controller
             'finalisasi',
             'dokterPemeriksa',
             'finalizedDoctor',
+            'sipDokter',
+            'sippPerawat',
             'waktuFinal',
             'tanggalPemeriksaan',
             'idKunjunganCode',
             'umur',
             'icdDescription',
-            'user'
+            'user',
+            'kembaliUrl',
+            'kembaliLabel'
         ));
     }
 }
